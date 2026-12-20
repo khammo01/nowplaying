@@ -102,15 +102,21 @@ PY
 trap 'cleanup_lock; echo "Received termination signal, exiting..."; exit 0' SIGTERM SIGINT
 sleep_pid=""; browser_pid=""; inventory_pid=""; immediate_poll_requested="false"
 request_immediate_poll() {
-    # BetterTouchTool calls this signal after a media command. Interrupt either
-    # the adaptive sleep or a browser probe that has stopped responding, then
-    # skip the next sleep so fresh metadata reaches Home Assistant immediately.
+    # Coalesce media events. Wake a sleeping poller, but let an in-flight
+    # browser scan finish (or hit its deadline) instead of spawning replacements.
     immediate_poll_requested="true"
     [[ -n "${sleep_pid:-}" ]] && kill "$sleep_pid" 2>/dev/null || true
-    [[ -n "${browser_pid:-}" ]] && kill "$browser_pid" 2>/dev/null || true
 }
 trap request_immediate_poll SIGUSR1
-trap cleanup_lock EXIT
+cleanup_instance() {
+    if [[ -n "$browser_pid" ]]; then
+        kill "$browser_pid" 2>/dev/null || true
+        wait "$browser_pid" 2>/dev/null || true
+    fi
+    cleanup_lock
+}
+trap 'exit 0' SIGTERM SIGINT
+trap cleanup_instance EXIT
 
 wait_for_command_or_timeout() {
     local wait_seconds="${1%%.*}" key_pressed=""
@@ -139,11 +145,14 @@ wait_for_command_or_timeout() {
 # Timing & Thresholds
 # ============================================================
 
-PAUSED_WINDOW_SEC=8; ACTIVE_CHECK_INTERVAL=3; PAUSED_CHECK_INTERVAL=3.5; IDLE_RECENT_CHECK_INTERVAL=5
-IDLE_WARM_CHECK_INTERVAL=7; IDLE_LONG_CHECK_INTERVAL=10; IDLE_WARM_AFTER_SEC=60; IDLE_LONG_AFTER_SEC=300
+PAUSED_WINDOW_SEC=8; ACTIVE_CHECK_INTERVAL=4; PAUSED_CHECK_INTERVAL=4; IDLE_RECENT_CHECK_INTERVAL=6
+IDLE_WARM_CHECK_INTERVAL=10; IDLE_LONG_CHECK_INTERVAL=15; IDLE_WARM_AFTER_SEC=60; IDLE_LONG_AFTER_SEC=300
 CACHE_CLEANUP_INTERVAL=3600; next_check_interval="$ACTIVE_CHECK_INTERVAL"; last_polled_time="--:--:--.---"
 last_cache_cleanup=0; last_browser_inventory=0
-BROWSER_INVENTORY_ACTIVE_INTERVAL=8; BROWSER_INVENTORY_IDLE_INTERVAL=30
+BROWSER_INVENTORY_ACTIVE_INTERVAL=12; BROWSER_INVENTORY_IDLE_INTERVAL=30
+last_gui_poll_started=-2
+last_media_remote_sample=-30
+media_remote_json='{}'
 NOWPLAYING_AUTO_UPDATE_ENABLED="${NOWPLAYING_AUTO_UPDATE_ENABLED:-true}"
 NOWPLAYING_AUTO_UPDATE_INTERVAL="${NOWPLAYING_AUTO_UPDATE_INTERVAL:-3600}"
 last_auto_update_check=0
@@ -231,6 +240,12 @@ clock_now_ms() {
     '
 }
 epoch_now() { date +%s; }
+# The alarm survives exec: the GUI client itself is bounded, not a wrapper
+# process that can die while leaving an osascript behind.
+bounded_osascript() {
+    local timeout="$1"; shift
+    exec perl -e 'my $seconds = shift; alarm($seconds); exec {$ARGV[0]} @ARGV or die $!;' "$timeout" osascript "$@"
+}
 cecho()     { printf '%b\n' "$1"; }
 read_meeting_state() {
     local now response state
@@ -292,7 +307,12 @@ read_local_activity() {
     if ! jq -e . >/dev/null 2>&1 <<<"$json"; then
         json='{"in_use":true,"locked":false,"screen_off":false,"idle_seconds":0,"reason":"agent unavailable"}'
     fi
-    local_computer_active=$(jq -r '.in_use // .active // true' <<<"$json")
+    local_computer_active=$(jq -r '
+        if .locked == true or .screen_off == true or .display_asleep == true then false
+        elif (.in_use | type) == "boolean" then .in_use
+        elif (.active | type) == "boolean" then .active
+        else true end
+    ' <<<"$json")
     local_computer_locked=$(jq -r '.locked // false' <<<"$json")
     local_display_asleep=$(jq -r '.screen_off // .display_asleep // false' <<<"$json")
     local_idle_seconds=$(jq -r '.idle_seconds // 0' <<<"$json")
@@ -569,7 +589,7 @@ get_music_artwork() {
             return 0
         fi
     fi
-    result=$(osascript <<'EOF'
+    result=$(bounded_osascript 7 <<'EOF'
 tell application "Music"
     try
         if player state is not stopped and (count of artworks of current track) > 0 then
@@ -641,7 +661,11 @@ EOF
 # ============================================================
 
 read_music_sensor() {
-osascript <<'EOF'
+if ! pgrep -x Music >/dev/null 2>&1; then
+    printf '%s\n' '{"playing":false}'
+    return
+fi
+bounded_osascript 7 <<'EOF'
 on escape_text(t)
     if t is missing value then return ""
     set s to t as string
@@ -867,7 +891,7 @@ parse_media_remote_json() {
     ) || row=""
     if [[ -z "$row" ]]; then
         media_remote_playing="false"
-        btt_track=""; btt_artist=""; btt_album=""; btt_app_name=""; btt_bundle_id=""; btt_parent_bundle_id=""; btt_duration_sec=0
+        btt_track=""; btt_artist=""; btt_album=""; btt_app_name=""; btt_bundle_id=""; btt_parent_bundle_id=""; btt_duration_sec=0; btt_media_source="mediaremote"
         return
     fi
     IFS=$'\x1f' read -r parsed_playing btt_track btt_artist btt_album btt_app_name btt_bundle_id btt_parent_bundle_id btt_duration_sec <<< "$row"
@@ -895,7 +919,7 @@ parse_media_remote_json() {
 }
 read_quicklook_selection_path() {
     local selected_path
-    selected_path=$(osascript <<'APPLESCRIPT' 2>/dev/null
+    selected_path=$(bounded_osascript 4 <<'APPLESCRIPT' 2>/dev/null
 tell application "Finder"
     try
         if (count of selection) is 1 then
@@ -1719,7 +1743,20 @@ while true; do
         wait_for_command_or_timeout "$LOCAL_INACTIVE_CHECK_INTERVAL"
         continue
     fi
-    media_remote_json=$(read_media_remote_defaults)
+    # Even a burst of media commands cannot spin up unbounded GUI clients.
+    while (( SECONDS - last_gui_poll_started < 2 )); do /bin/sleep 1; done
+    last_gui_poll_started=$SECONDS
+    # BTT updates the event cache, including pauses and source changes. In
+    # steady state, query directly only as a periodic recovery/read-through.
+    if event_info=$(jq -ce --argjson now "$loop_now_epoch" '
+        select((.sampled_epoch|type)=="number" and .sampled_epoch <= $now
+               and $now-.sampled_epoch < 15) | .info | select((.isPlaying|type)=="boolean")
+    ' "$CACHE_ROOT/btt-media-state.json" 2>/dev/null); then
+        media_remote_json="$event_info"
+    elif (( SECONDS - last_media_remote_sample >= 15 )); then
+        media_remote_json=$(read_media_remote_defaults)
+        last_media_remote_sample=$SECONDS
+    fi
     parse_media_remote_json "$media_remote_json"
     # ========================================================
     # SENSOR READ — Music.app
@@ -1749,16 +1786,18 @@ while true; do
     else
         browser_output="$CACHE_ROOT/browser-probe.$$.json"
         : > "$browser_output"
-        osascript "$NOWPLAYING_ROOT/safari_youtube_nowplaying.applescript" \
-            > "$browser_output" 2>/dev/null &
+        bounded_osascript 10 "$NOWPLAYING_ROOT/safari_youtube_nowplaying.applescript" \
+            > "$browser_output" 2>/dev/null 9>&- &
         browser_pid=$!
+        # A USR1 can interrupt Bash wait without ending the child.
+        while kill -0 "$browser_pid" 2>/dev/null; do
+            wait "$browser_pid" 2>/dev/null || true
+        done
         wait "$browser_pid" 2>/dev/null || true
         browser_pid=""
         browser_json=$(cat "$browser_output" 2>/dev/null)
         rm -f "$browser_output"
-        # A controller refresh may interrupt this probe. Keep the last known
-        # browser state for this partial cycle; the signal also suppresses the
-        # sleep, so the next complete probe replaces it immediately.
+        # A timed-out probe is not evidence the browser video stopped.
         if [[ -n "$browser_json" ]]; then
             parse_video_json "$browser_json" "youtube"
         fi
@@ -1776,15 +1815,17 @@ while true; do
             timing_start_ms=$(timestamp_ms)
             vlc_json=$(
                 OMDB_API_KEY="${OMDB_API_KEY:-}" \
-                    osascript "$NOWPLAYING_ROOT/VLC_nowplaying.applescript" 2>/dev/null
+                    bounded_osascript 12 "$NOWPLAYING_ROOT/VLC_nowplaying.applescript" 2>/dev/null
             )
             vlc_json=$(enrich_vlc_episode_json "$vlc_json")
-            # A VLC win replaces browser-specific fields rather than inheriting
-            # metadata from the last YouTube item.
-            track=""; artist=""; album=""; genre=""; year=""; summary=""; description=""
-            view_count=""; published_date=""; subscriber_count=""; playlist_name=""
-            video_id=""; thumbnail_url=""; url=""
-            parse_video_json "$vlc_json" "vlc"
+            if [[ -n "$vlc_json" ]]; then
+                # A VLC win replaces browser-specific fields rather than inheriting
+                # metadata from the last YouTube item.
+                track=""; artist=""; album=""; genre=""; year=""; summary=""; description=""
+                view_count=""; published_date=""; subscriber_count=""; playlist_name=""
+                video_id=""; thumbnail_url=""; url=""
+                parse_video_json "$vlc_json" "vlc"
+            fi
             if [[ -s "$CACHE_ROOT/vlc-playback-speed" ]]; then
                 playback_speed=$(cat "$CACHE_ROOT/vlc-playback-speed")
             fi
@@ -1866,7 +1907,7 @@ while true; do
         browser_inventory_interval="$BROWSER_INVENTORY_ACTIVE_INTERVAL"
     fi
     if [[ -z "$inventory_pid" ]] && (( loop_now_epoch - last_browser_inventory >= browser_inventory_interval )); then
-        "$NOWPLAYING_ROOT/refresh_browser_cache.sh" >/dev/null 2>&1 &
+        "$NOWPLAYING_ROOT/refresh_browser_cache.sh" >/dev/null 2>&1 9>&- &
         inventory_pid=$!
         last_browser_inventory="$loop_now_epoch"
     fi

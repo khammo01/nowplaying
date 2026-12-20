@@ -101,3 +101,18 @@ Native Music and VLC detection is unchanged.
 The working reference firmware for the rectangular touch controller and the round rotary controller is published under [`controllers/`](controllers/README.md). It includes the Home Assistant queue/conflict package, hardware-specific ESPHome profiles, required local components, and font setup. Both profiles consume the same NowPlaying metadata and command contract.
 
 The [`custom_components/nowplaying`](custom_components/nowplaying/README.md) Home Assistant integration presents that same state as a native `media_player` and groups the queue, active Mac, connection, conflict, source, and refresh entities as one device.
+
+## Low-churn display and media probes
+
+The activity LaunchAgent uses one persistent native display reader instead of
+creating a new AppleScript process every second. The normal manual/automatic
+updaters build the reader locally and reload the existing activity LaunchAgent
+when needed. For a manual pull, run
+`./scripts/install_session_display_sampler.sh --reload-agent`, then restart
+NowPlaying in its existing terminal. On a Mac without Swift command-line
+tools, the old display query is paced to at most once every five seconds.
+A stale native sample is unknown, never evidence of a sleeping display.
+
+The collector coalesces refresh requests, bounds media probes, backs off when
+idle, and uses recent BTT event metadata before querying BTT again. Playback
+controls and display sleep/wake behavior are unchanged.

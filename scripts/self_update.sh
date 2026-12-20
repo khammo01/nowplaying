@@ -58,6 +58,17 @@ if ! git merge --ff-only --quiet "$upstream"; then
     exit 0
 fi
 
+# Reload only this host's existing activity agent when the new reader or
+# activity code is needed. With no Swift compiler the paced fallback works.
+if [[ -x "$ROOT/scripts/install_session_display_sampler.sh" ]]; then
+    reload=()
+    if [[ ! -x "$ROOT/cache/session-display-sampler" ]] ||
+       ! git diff --quiet "$head_commit" HEAD -- scripts/session_display_sampler.swift scripts/nagbot_computer_agent.sh; then
+        reload=(--reload-agent)
+    fi
+    "$ROOT/scripts/install_session_display_sampler.sh" ${reload[@]+"${reload[@]}"} || true
+fi
+
 # BTT preferences may sync between Macs, but script paths and action UUIDs are
 # local. Rebuild the fast-path actions from this Mac's own BTT database after
 # every successful source update.

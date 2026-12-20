@@ -20,7 +20,7 @@ fi
 
 info="${BTT_NOWPLAYING_INFO_JSON:-}"
 if [[ -z "$info" ]]; then
-    info=$(/usr/bin/osascript -e \
+    info=$(/usr/bin/perl -e 'alarm 2; exec {$ARGV[0]} @ARGV or die $!;' /usr/bin/osascript -e \
         'tell application "BetterTouchTool" to get_string_variable "BTTNowPlayingInfoSequoia"' \
         2>/dev/null)
 fi
@@ -43,14 +43,16 @@ row=$(print -r -- "$info" | /usr/bin/jq -r '
 [[ -n "$row" ]] || exit 0
 
 IFS=$'\x1f' read -r playing title artist album app_name bundle_id parent_bundle_id duration_sec <<< "$row"
-previous=$(/usr/bin/jq -r '.is_playing // empty' "$state_file" 2>/dev/null)
-[[ "$playing" != "$previous" ]] || exit 0
-
+previous=$(/usr/bin/jq -r 'if (.is_playing|type)=="boolean" then .is_playing else empty end' "$state_file" 2>/dev/null)
 observed_at=$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')
 temporary="${state_file}.$$"
-/usr/bin/jq -n --argjson is_playing "$playing" --arg observed_at "$observed_at" \
-    '{is_playing:$is_playing,observed_at:$observed_at}' > "$temporary" || exit 0
-/bin/mv "$temporary" "$state_file"
+/usr/bin/jq -e --argjson is_playing "$playing" --arg observed_at "$observed_at" \
+    --argjson sampled_epoch "$(/bin/date +%s)" \
+    '{is_playing:$is_playing,observed_at:$observed_at,sampled_epoch:$sampled_epoch,
+      info:{isPlaying,title,artist,album,appName,bundleIdentifier,parentBundleIdentifier,duration}}' \
+    <<< "$info" > "$temporary" || { /bin/rm -f "$temporary"; exit 0; }
+/bin/mv "$temporary" "$state_file" || exit 0
+[[ "$playing" != "$previous" ]] || exit 0
 
 # Wake the full scanner immediately. Its authoritative payload will replace the
 # provisional MediaRemote payload below as soon as source discovery completes.

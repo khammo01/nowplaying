@@ -23,7 +23,13 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
   rm -rf "$LOCK_DIR"; mkdir "$LOCK_DIR" || exit 1
 fi
 printf '%s\n' "$$" > "$LOCK_DIR/pid"
+display_sampler_pid=""
+next_sampler_start=0
 cleanup_agent_lock() {
+  if [[ -n "$display_sampler_pid" ]]; then
+    kill "$display_sampler_pid" 2>/dev/null || true
+    wait "$display_sampler_pid" 2>/dev/null || true
+  fi
   local owner
   owner=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
   [[ "$owner" == "$$" ]] && rm -rf "$LOCK_DIR"
@@ -34,6 +40,14 @@ trap 'exit 0' INT TERM
 last_signature=""; last_emit=0
 while true; do
   now=$(date +%s)
+  if [[ -x "$CACHE_ROOT/session-display-sampler" ]] &&
+     { [[ -z "$display_sampler_pid" ]] || ! kill -0 "$display_sampler_pid" 2>/dev/null; } &&
+     (( now >= next_sampler_start )); then
+    [[ -z "$display_sampler_pid" ]] || wait "$display_sampler_pid" 2>/dev/null || true
+    "$CACHE_ROOT/session-display-sampler" "$CACHE_ROOT/session-display-sample.json" &
+    display_sampler_pid=$!
+    next_sampler_start=$((now + 15))
+  fi
   session=$("$ROOT/scripts/nca_plugins/session_state.sh" 2>/dev/null || printf '{}')
   jq -e . >/dev/null 2>&1 <<<"$session" || session='{}'
   locked=$(jq -r '.locked // false' <<<"$session")

@@ -11,6 +11,7 @@ set -u
 locked="false"
 display_asleep="false"
 idle_seconds=0
+lg_connected=null
 
 if command -v ioreg >/dev/null 2>&1; then
     root_state=$(ioreg -n Root -d1 2>/dev/null || true)
@@ -25,13 +26,42 @@ if command -v ioreg >/dev/null 2>&1; then
     fi
 fi
 
-if command -v osascript >/dev/null 2>&1; then
-    asleep=$(osascript -l JavaScript \
-        -e 'ObjC.import("CoreGraphics"); $.CGDisplayIsAsleep($.CGMainDisplayID())' \
-        2>/dev/null || true)
-    [[ "$asleep" == "1" ]] && display_asleep="true"
+sampler_cache="${NCA_DISPLAY_SAMPLE_FILE:-$(dirname "$0")/../../cache/session-display-sample.json}"
+sampler_bin="$(dirname "$sampler_cache")/session-display-sampler"
+display_probe=""
+if [[ -x "$sampler_bin" || -n "${NCA_DISPLAY_SAMPLE_FILE:-}" ]]; then
+    # A missing or stale native sample is unknown. Never fall back to a
+    # once-per-second GUI client on a host that has the sampler installed.
+    now=$(date +%s)
+    display_probe=$(jq -c --argjson now "$now" '
+        select((.sampled_at|type)=="number" and .sampled_at <= $now and $now-.sampled_at <= 4)
+    ' "$sampler_cache" 2>/dev/null || true)
+elif command -v osascript >/dev/null 2>&1; then
+    # Macs without Swift tooling still must not create a GUI client each second.
+    fallback_cache="${sampler_cache%.json}-fallback.json"
+    now=$(date +%s)
+    display_probe=$(jq -c --argjson now "$now" '
+        select((.sampled_at|type)=="number" and .sampled_at <= $now and $now-.sampled_at < 5)
+    ' "$fallback_cache" 2>/dev/null || true)
+    if [[ -z "$display_probe" ]]; then
+        display_probe=$(perl -e 'alarm 3; exec {$ARGV[0]} @ARGV or die $!;' osascript -l JavaScript \
+            -e 'ObjC.import("AppKit"); ObjC.import("CoreGraphics"); var names=ObjC.unwrap($.NSScreen.screens).map(s=>ObjC.unwrap(s.localizedName)); var main=$.CGMainDisplayID(); JSON.stringify({valid:main!==0 && names.length>0,asleep:!!$.CGDisplayIsAsleep(main),lg_connected:names.some(n=>String(n).toUpperCase().includes("LG TV"))})' \
+            2>/dev/null || true)
+        # Store an invalid result too to avoid retrying every second on failure.
+        display_probe=$(jq -c --argjson now "$now" 'if type=="object" then . + {sampled_at:$now} else {sampled_at:$now,valid:false} end' \
+            <<< "${display_probe:-null}" 2>/dev/null || true)
+        [[ -n "$display_probe" ]] || display_probe="{\"sampled_at\":$now,\"valid\":false}"
+        if [[ -d "$(dirname "$fallback_cache")" ]]; then
+            tmp="$fallback_cache.$$"
+            if printf '%s\n' "$display_probe" > "$tmp"; then mv -f "$tmp" "$fallback_cache"; fi
+        fi
+    fi
 fi
-
+# No accessible WindowServer/display is unknown, not asleep/disconnected.
+if jq -e '.valid == true and (.asleep|type)=="boolean" and (.lg_connected|type)=="boolean"' >/dev/null 2>&1 <<<"$display_probe"; then
+    display_asleep=$(jq -r '.asleep' <<<"$display_probe")
+    lg_connected=$(jq -r '.lg_connected' <<<"$display_probe")
+fi
 active="true"
 reason="active"
 if [[ "$locked" == "true" ]]; then
@@ -41,9 +71,10 @@ elif [[ "$display_asleep" == "true" ]]; then
 fi
 
 jq -nc \
+    --argjson lg_connected "$lg_connected" \
     --argjson active "$active" \
     --argjson locked "$locked" \
     --argjson display_asleep "$display_asleep" \
     --argjson idle_seconds "$idle_seconds" \
     --arg reason "$reason" \
-    '{active:$active,locked:$locked,display_asleep:$display_asleep,idle_seconds:$idle_seconds,reason:$reason}'
+    '{lg_connected:$lg_connected,active:$active,locked:$locked,display_asleep:$display_asleep,idle_seconds:$idle_seconds,reason:$reason}'

@@ -7,4 +7,5 @@ if [[ -n "$(git status --porcelain)" ]]; then
 fi
 git pull --ff-only
 ./scripts/check.sh
+./scripts/install_session_display_sampler.sh --reload-agent || true
 echo "Updated. Stop and restart NowPlaying.sh in its existing terminal to load all changes."
