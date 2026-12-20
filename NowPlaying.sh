@@ -1702,6 +1702,15 @@ emit_cli() {
 # ============================================================
 
 check_for_self_update
+# The previous updater may have installed this revision before it knew
+# about the sampler. Bootstrap it on the new collector's first startup too.
+sampler="$CACHE_ROOT/session-display-sampler"
+sampler_source="$NOWPLAYING_ROOT/scripts/session_display_sampler.swift"
+sampler_installer="$NOWPLAYING_ROOT/scripts/install_session_display_sampler.sh"
+if [[ -x "$sampler_installer" ]] &&
+   [[ ! -x "$sampler" || "$sampler_source" -nt "$sampler" ]]; then
+    "$sampler_installer" --reload-agent 9>&- || true
+fi
 load_persistent_state
 read_meeting_state
 draw_startup_screen
