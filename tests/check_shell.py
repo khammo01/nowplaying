@@ -46,8 +46,12 @@ OMDB_API_KEY=test-only
         env = dict(os.environ, PATH=str(mock) + ':' + os.environ['PATH'],
                    MOCK_REQUESTS=str(root / 'requests.jsonl'), TERM='dumb')
         env.pop('NOWPLAYING_CONFIG', None)
+        # The interactive status screen now waits with Bash's built-in `read`
+        # instead of an external sleep command. Send its documented quit key
+        # after the first fully emitted cycle so this remains a bounded
+        # orchestration test rather than depending on the obsolete sleep mock.
         result = subprocess.run(['bash', str(root / 'NowPlaying.sh')], env=env,
-                                input='q', capture_output=True, text=True, timeout=20)
+                                capture_output=True, text=True, input="q\n", timeout=20)
         assert result.returncode == 0, result.stderr
         assert not result.stderr, result.stderr
         requests = [json.loads(line) for line in (root / 'requests.jsonl').read_text().splitlines()]
@@ -67,3 +71,21 @@ OMDB_API_KEY=test-only
         assert queued['author'] == 'YouTube', queued
         assert queued['duration_sec'] == 0, queued
 print('Passed idle/playing orchestration checks with isolated config and mocked network.')
+
+# Closed stdin must retain the normal polling interval and stay interruptible.
+import time
+source = (ROOT / 'NowPlaying.sh').read_text()
+wait_function = source[source.index('wait_for_command_or_timeout() {'):source.index('# Timing & Thresholds')]
+prefix = 'immediate_poll_requested=false; sleep_pid=""\n' + wait_function
+started = time.monotonic()
+subprocess.run(['bash', '-c', prefix + '\nwait_for_command_or_timeout 1'],
+               stdin=subprocess.DEVNULL, check=True, timeout=3)
+assert 0.9 <= time.monotonic() - started < 2.5
+program = prefix + '\ntrap \'immediate_poll_requested=true; [[ -n "$sleep_pid" ]] && kill "$sleep_pid" 2>/dev/null || true\' USR1\nwait_for_command_or_timeout 5'
+process = subprocess.Popen(['bash', '-c', program], stdin=subprocess.DEVNULL)
+time.sleep(0.15)
+started = time.monotonic()
+process.send_signal(__import__('signal').SIGUSR1)
+process.wait(timeout=2)
+assert time.monotonic() - started < 1.5
+print('Passed closed-input pacing and immediate command wake-up checks.')

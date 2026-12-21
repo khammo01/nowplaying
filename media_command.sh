@@ -6,6 +6,14 @@ command_name="${1:-}"
 media_source="${2:-}"
 value="${3:-}"
 
+# A deliberate controller command cancels the short dock-reconnect guard.
+case "$command_name" in
+  system_playpause|playpause|next|next_video)
+    mkdir -p "$root/cache"
+    touch "$root/cache/dock-guard-user-command-at"
+    ;;
+esac
+
 signal_refresh() {
   local lock_dir="$root/cache/nowplaying.lock"
   local lock_file="$lock_dir/lock.json"
@@ -34,9 +42,7 @@ fi
 
 case "$media_source:$command_name" in
   *:system_playpause)
-    # Exact queue selection owns playback during its short handoff window.
-    # Suppress a duplicate generic command from the same controller press so
-    # it cannot resume Safari's previously selected tab behind the new video.
+    # An exact queue selection owns playback during its short handoff.
     handoff_file="$root/cache/exact-youtube-handoff-until"
     handoff_until=0
     [[ -r "$handoff_file" ]] && handoff_until="$(<"$handoff_file")"
@@ -44,15 +50,21 @@ case "$media_source:$command_name" in
       print -- "suppressed duplicate playpause during exact YouTube handoff"
       exit 0
     fi
-    # Safari sometimes drops its macOS MediaRemote session while YouTube is
-    # still active. Prefer the exact cached YouTube tab in that case; all
-    # other sources retain the ordinary system media-key behavior.
-    if /usr/bin/jq -e '(.active // (if ((now-(.recent_active.last_confirmed_at//0)) <= 900) then .recent_active else null end)) | .is_youtube_video == true and ((.browser // "") != "")' \
-      "$root/cache/browser-inventory.json" >/dev/null 2>&1; then
-      /usr/bin/osascript "$root/youtube_target_command.applescript" playpause
-    else
-      /opt/homebrew/bin/nowplaying-cli togglePlayPause
-    fi
+    # Use the authoritative cached browser identity without an all-tab scan.
+    # Only an absent YouTube target permits the system media-key fallback.
+    target_result=$(/usr/bin/osascript "$root/youtube_target_command.applescript" system_playpause cached_only) || exit $?
+    case "$target_result" in
+      NO_TARGET\|*)
+        if [[ -x /opt/homebrew/bin/nowplaying-cli ]]; then
+          /opt/homebrew/bin/nowplaying-cli togglePlayPause
+        else
+          # Explicit dashboard request only. Dock transitions never toggle.
+          /usr/bin/osascript -e 'tell application "BetterTouchTool" to trigger_action "{\"BTTPredefinedActionType\":23}"'
+        fi
+        ;;
+      ERROR\|*) print -u2 -- "$target_result"; exit 1 ;;
+      *) print -r -- "$target_result" ;;
+    esac
     ;;
   youtube:playpause|youtube:fullscreen|youtube:captions|youtube:slower|youtube:faster)
     /usr/bin/osascript "$root/youtube_target_command.applescript" "$command_name" "$value"

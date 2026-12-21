@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory() as temp:
     run("git", "commit", "-m", "invalid update", cwd=source)
     run("git", "push", cwd=source)
     rejected = run("./scripts/self_update.sh", cwd=client, check=False)
-    assert rejected.returncode == 0, (rejected.stdout, rejected.stderr)
+    assert rejected.returncode == 12, (rejected.stdout, rejected.stderr)
     assert (client / "version.txt").read_text() == "two\n"
     assert "failed validation" in rejected.stderr
 

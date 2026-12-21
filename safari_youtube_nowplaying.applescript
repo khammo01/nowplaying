@@ -142,6 +142,13 @@ with timeout of 12 seconds
 	-- TAB PLAYBACK PROBE
 	-- ============================================================
 
+	set manualPlayGuard to read POSIX file ((POSIX path of (path to home folder)) & "NowPlaying/scripts/youtube_manual_play_guard.js") as «class utf8»
+set guardUntil to "0"
+try
+ set guardUntil to do shell script "/bin/cat " & quoted form of ((POSIX path of (path to home folder)) & "NowPlaying/cache/youtube-hdmi-guard-until") & " 2>/dev/null | /usr/bin/grep -Ex '[0-9]{13}'"
+end try
+set manualPlayGuard to "window.__nagmenuHDMIUntil=" & guardUntil & ";" & linefeed & manualPlayGuard
+
 	set probeJS to "(() => {" & linefeed & ¬
 		"try {" & linefeed & ¬
 		" const host=(location.hostname||'').toLowerCase();" & linefeed & ¬
@@ -272,6 +279,9 @@ with timeout of 12 seconds
 		"     else if(visible)score=120;" & linefeed & ¬
 		"     else score=80;" & linefeed & ¬
 		"   }" & linefeed & ¬
+		" } else if(isYT&&fullscreen&&media.some(m=>m.paused&&!m.ended&&m.readyState>=2)){" & linefeed & ¬
+		"   // Keep the paused fullscreen presentation selected above background tabs." & linefeed & ¬
+		"   score=1000;" & linefeed & ¬
 		" }" & linefeed & ¬
 		"" & linefeed & ¬
 		" return [" & linefeed & ¬
@@ -290,6 +300,7 @@ with timeout of 12 seconds
 		" return '0|0|0|0|0|0|0|0|null';" & linefeed & ¬
 		"}" & linefeed & ¬
 		"})()"
+	set probeJS to manualPlayGuard & ";" & linefeed & probeJS
 
 
 	-- ============================================================

@@ -116,3 +116,118 @@ A stale native sample is unknown, never evidence of a sleeping display.
 The collector coalesces refresh requests, bounds media probes, backs off when
 idle, and uses recent BTT event metadata before querying BTT again. Playback
 controls and display sleep/wake behavior are unchanged.
+
+## Duplicate-process hardening (2026-11-11)
+
+The authoritative single-instance guard is now a kernel `flock` on
+`.nowplaying-instance.lock`, held on FD 9 for the poller's lifetime and across
+exec-based restarts. Never delete this lock file while running. The JSON owner
+record remains for BTT refresh signals and diagnostics, not as the sole mutex.
+An empty/missing JSON record can no longer let a concurrent launch steal ownership.
+Cache cleanup only expires artwork/metadata caches, never process locks or live
+computer-agent state. Long-lived computer-agent launches explicitly close FD 9.
+
+Artwork scratch files live in a private per-process temporary directory, including
+Music's AppleScript output. This prevents mixed bytes between pollers/testing
+copies. Per-device HA artwork URLs and source selection are unchanged. Duplicate
+loops previously had independent in-memory binge counters and artwork selection;
+last-writer-wins publishing could therefore alternate counts and images.
+
+The local `~/Applications/NowPlaying.command` wrapper also rejects an existing
+window owner rather than overwriting its PID and waiting to restart later. The
+LaunchAgent and BTT can continue using their existing entry points. No HA restart
+is needed. `tests/check_instance_race.py` checks 16 concurrent launches, missing
+owner metadata, and recovery after exit; the normal suite also tests the existing
+legacy lock and mocked media/HA behavior. Preserve existing media routing, audio
+activity, Movie Night and HUD contracts when updating this code.
+
+Regression checks must not launch media apps. VLC AppleScript compilation is
+skipped when VLC is closed (dictionary resolution itself can launch the app).
+Runtime polling already checks `pgrep -x VLC` before invoking its AppleScript,
+which also checks that VLC is running. A skipped compile is reported explicitly.
+
+YouTube controls likewise keep VLC commands in a dynamically compiled string
+behind their running check; a static VLC tell block would resolve its dictionary
+and potentially launch the app even for unrelated controller actions.
+
+## VLC episode filenames (2026-11-12)
+
+The loop recognizes `Show (year) - S01E02 - Episode title (1080p ...).mkv`,
+including the Abbott Elementary Season 1 files, plus dotted release names.
+The real filename takes priority over embedded VLC names (which may contain
+only the episode title). Technical release suffixes are removed while readable
+title punctuation is retained. Parsed show, season, episode and title remain
+available when TVMaze fails; TVMaze can still enrich them with official titles,
+artwork and synopsis. No playback controls or source arbitration changed.
+
+`tests/check_vlc_episode.py` exercises all 13 Abbott filename patterns, existing
+dotted names, absent filename fallback, title punctuation, multiline/escaped JSON,
+and non-episode rejection with network calls mocked. Run it through
+`scripts/check.sh`. Shell changes need a single-poller restart; do not open a
+second Terminal collector or overwrite the window owner's lock.
+
+## YouTube Shorts transport (2026-11-16)
+
+Shorts keeps hidden/preloaded videos before the visible player in the DOM. The
+browser inventory and exact play/pause command now select the visible Shorts
+video first (hidden preloads may falsely report playing), rather than blindly
+selecting the first `video` element. Other pages prefer actively playing media.
+The Shorts transport does not call the unrelated legacy `movie_player` API.
+This avoids marking a playing Short idle and resuming a paused background tab
+on the next controller press. Tests cover hidden placeholders, paused/playing
+Shorts, background playback and regular watch pages. Source scripts are read
+on the next command/poll; no poller restart is required. This does not claim to
+prevent macOS or YouTube reacting independently to USB-C output changes.
+
+## Dock-transition pause (2026-11-16)
+
+The failed selective and native paired-event guards have been removed. Browser
+snapshot probes timed out; the native listener never received display callbacks.
+Neither issued a pause. The current Mac mini implementation instead
+uses BTT Screen/Display Did Connect (792) and Did Disconnect (793). Both feed
+`scripts/dock_display_pause.py`. It checks the actual LG display UUID against a
+seeded presence cache, ignoring other display changes. BTT import stores its
+name field as a regex, so the verified event filter is `.*`; LG scoping happens
+in the handler, not against unreliable empty disconnect names.
+
+On an LG presence change the handler explicitly pauses system-current media and
+all YouTube videos/audio in running Safari/Chrome, independently. Short attempts
+at 0/1/3 seconds catch delayed autoplay, with a four-second burst deadline and
+single-flight lock. A subsequent NowPlaying play/next cancels remaining attempts.
+A deliberate direct Safari click-play inside that short interval may be paused;
+wait until it settles. Per-tab browser errors are suppressed by the existing
+helper, so dispatch/exit status alone does not prove every tab stopped.
+
+No new watcher daemon is required. Trigger UUIDs are
+`BDF49907-2B01-4BCB-BBBD-C7659C42F55A` and
+`8FFE6EDD-24FE-4EB7-8A6C-E8AAE0031678`; disable only these to roll back.
+Logs: `~/Library/Logs/NagBot/dock-display-pause.log`.
+
+### Work Mac portability (2026-11-16)
+
+Shared source is reconciled across both Macs; `config.local.sh`, credentials, caches and machine identity stay local. The LG pause helper keeps the Mini's verified displayplacer/nowplaying-cli route. On a Mac without those tools it uses the built-in display inventory (verified LG vendor/product/serial) and the existing **Pause Media** Shortcut, whose actions must be explicit local-device Pause, never toggle. No extra audio polling service is installed.
+
+For the Work Mac, install display events with `python3 scripts/install_btt_dock_pause.py --preset Global-Universal --host "$(hostname -s)" --python /usr/bin/python3`. The host guard prevents these synced rules from running on the Mini. Existing Mini Personal Mac rules are preserved. Seed the helper once before enabling events. Do not reinstall over existing display rules blindly.
+
+The ordinary dashboard's system-media toggle uses BTT's documented Play/Pause action only if nowplaying-cli is absent; this fallback is never used by the dock pause rule. Git auto-update intentionally remains blocked while local source changes are uncommitted. Equal runtime source hashes, not equal Git HEAD or enabled BTT cloud sync alone, establish the current matched version.
+
+### Resume source lifetime (November 17, 2026)
+`media_source_present` reports fresh browser target closure or VLC exit/unload,
+independently of playback state. Failed/stale inspection is unknown, not closed.
+Source identity survives collector restart without extending HA's 15-minute
+resume window. New NagBot announcements select NagBot while not playing.
+
+### Local activity detector and login sessions
+
+The separate `nagbot_computer_agent.sh` background process is started by
+NowPlaying and posts local session evidence to HA. A missing WindowServer/main
+display (`CGMainDisplayID() == 0` or no NSScreen entries), including a detached
+helper left in an old login session, is **unknown**, never evidence of sleep or
+physical monitor disconnection. The session plugin fails active with null LG
+attachment in that case. Restart only this helper in the current interactive
+login session to restore display metadata; do not restart media apps or blank
+the display as a test. Regression: `python3 tests/check_session_probe.py`.
+
+Work Mac YouTube autoplay guard: 20 seconds only after a verified LG topology change. No guard after expiry or missing event, and no automatic resume by the guard. Refresh any tabs still holding the older persistent hook.
+
+Work Mac desk monitor telemetry reads the physical LG by its local BetterDisplay UUID and sends only to input_number.work_mac_monitor_brightness. The 60-second Work BTT action is host-guarded; no connection or read error changes HA or the screen. Mini telemetry remains independent.

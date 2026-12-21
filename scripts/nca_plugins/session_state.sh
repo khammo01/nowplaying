@@ -62,6 +62,16 @@ if jq -e '.valid == true and (.asleep|type)=="boolean" and (.lg_connected|type)=
     display_asleep=$(jq -r '.asleep' <<<"$display_probe")
     lg_connected=$(jq -r '.lg_connected' <<<"$display_probe")
 fi
+
+# On the Work Mac, the background agent may have no WindowServer screen
+# list. Registry evidence is positive-only: a failed or empty probe cannot
+# say a KVM has selected a different computer. Never infer screen sleep here.
+if [[ "$lg_connected" == "null" ]] && [[ "${NCA_REGISTRY_DISPLAY_FALLBACK:-false}" == "true" ]]; then
+    if /usr/sbin/ioreg -r -c IOPortTransportStateDisplayPort -d 1 -l -w 0 2>/dev/null |
+        awk '/"ProductName"[[:space:]]*=[[:space:]]*"LG TV SSCR2"[[:space:]]*$/ { found=1 } END { exit !found }'; then
+        lg_connected=true
+    fi
+fi
 active="true"
 reason="active"
 if [[ "$locked" == "true" ]]; then

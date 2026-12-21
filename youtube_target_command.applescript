@@ -28,9 +28,16 @@ end inventory_path
 
 on read_cached_target()
 	try
-		set cacheText to do shell script "/usr/bin/jq -r '(.active // (if ((now-(.recent_active.last_confirmed_at//0)) <= 900) then .recent_active else null end)) as $t | if ($t.browser // \"\") != \"\" then [$t.browser,$t.window_index,$t.tab_index,$t.url] | join(\"|\") else empty end' " & quoted form of my inventory_path()
+		set cacheText to do shell script "/usr/bin/jq -r '(([.tabs[]? | select(.is_youtube_video == true and .media_metadata.playing == true)] | sort_by(.media_metadata.last_playback_at_ms // 0) | last) // ([.tabs[]? | select(.is_youtube_video == true and .media_metadata.paused == true)] | sort_by(.media_metadata.last_playback_at_ms // 0) | last) // .active // (if ((now-(.recent_active.last_confirmed_at//0)) <= 900) then .recent_active else null end)) as $t | if ($t.browser // \"\") != \"\" then [$t.browser,$t.window_index,$t.tab_index,$t.url] | join(\"|\") else empty end' " & quoted form of my inventory_path()
 		set cacheParts to my split_pipe(cacheText)
 		if (count of cacheParts) ≥ 4 then return {item 1 of cacheParts, (item 2 of cacheParts as integer), (item 3 of cacheParts as integer), item 4 of cacheParts}
+	on error
+	end try
+	-- An existing inventory is authoritative even when it has no current
+	-- target. A leftover legacy file must not resurrect an unrelated video.
+	try
+		do shell script "test -f " & quoted form of my inventory_path()
+		return {}
 	on error
 	end try
 	-- Legacy cache remains a startup fallback while the observer warms up.
@@ -81,8 +88,7 @@ on resolve_chrome_target(windowIndex, tabIndex, expectedURL)
 	return {}
 end resolve_chrome_target
 
-on resolve_cached_target()
-	set targetParts to my read_cached_target()
+on resolve_cached_target(targetParts)
 	if (count of targetParts) < 4 then return {}
 	set browserName to item 1 of targetParts
 	set windowIndex to item 2 of targetParts
@@ -100,8 +106,41 @@ on resolve_cached_target()
 	return {browserName, item 1 of resolvedTarget, item 2 of resolvedTarget}
 end resolve_cached_target
 
+on fullscreen_probe_js()
+	return "(() => {const media=Array.from(document.querySelectorAll('video'));const p=document.getElementById('movie_player');return media.length>0&&!!(document.fullscreenElement||document.webkitFullscreenElement||document.webkitIsFullScreen||media.some(v=>v.webkitDisplayingFullscreen||v.webkitPresentationMode==='fullscreen')||(p&&p.classList.contains('ytp-fullscreen')));})()"
+end fullscreen_probe_js
+
+on resolve_fullscreen_target()
+	-- Native Safari fullscreen does not reliably follow AppleScript's front
+	-- window ordering after pause. Inspect the presentation itself first.
+	set fullscreenProbe to my fullscreen_probe_js()
+	if application "Safari" is running then
+		tell application "Safari"
+			repeat with candidateWindow in windows
+				repeat with candidateTab in tabs of candidateWindow
+					try
+						if my is_youtube_video(URL of candidateTab) and (do JavaScript fullscreenProbe in candidateTab) then return {"Safari", candidateWindow, candidateTab}
+					end try
+				end repeat
+			end repeat
+		end tell
+	end if
+	if application "Google Chrome" is running then
+		tell application "Google Chrome"
+			repeat with candidateWindow in windows
+				repeat with candidateTab in tabs of candidateWindow
+					try
+						if my is_youtube_video(URL of candidateTab) and (execute candidateTab javascript fullscreenProbe) then return {"Google Chrome", candidateWindow, candidateTab}
+					end try
+				end repeat
+			end repeat
+		end tell
+	end if
+	return {}
+end resolve_fullscreen_target
+
 on resolve_playing_fallback()
-	set playingProbe to "(() => { const v=document.querySelector('video'); return !!(v && !v.paused && !v.ended && v.readyState >= 2); })()"
+	set playingProbe to "(() => [...document.querySelectorAll('video')].some(v=>!v.paused&&!v.ended&&v.readyState>=2))()"
 	if application "Safari" is running then
 		tell application "Safari"
 			repeat with candidateWindow in windows
@@ -159,9 +198,27 @@ end javascript_on_target
 on run argv
 	if (count of argv) < 1 then error "Missing YouTube command"
 	set commandName to item 1 of argv
-	set targetParts to my resolve_cached_target()
-	if (count of targetParts) < 3 then set targetParts to my resolve_playing_fallback()
-	if (count of targetParts) < 3 then return "No current YouTube video found"
+	set systemToggle to commandName is "system_playpause"
+	if systemToggle then set commandName to "playpause"
+	set cachedOnly to false
+	if (count of argv) ≥ 2 and item 2 of argv is "cached_only" then set cachedOnly to true
+	set targetParts to {}
+	if not cachedOnly then set targetParts to my resolve_fullscreen_target()
+	if (count of targetParts) < 3 then
+		set cachedParts to my read_cached_target()
+		if (count of cachedParts) >= 4 then
+			if my is_youtube_video(item 4 of cachedParts) then
+				set targetParts to my resolve_cached_target(cachedParts)
+				if (count of targetParts) < 3 then return "ERROR|The selected YouTube tab is no longer open"
+			end if
+		else if not systemToggle and not cachedOnly then
+			set targetParts to my resolve_playing_fallback()
+		end if
+	end if
+	if (count of targetParts) < 3 then return "NO_TARGET|No current YouTube video found"
+	if commandName is "target" then
+		return (item 1 of targetParts) & "|" & my javascript_on_target(targetParts, "location.href")
+	end if
 
 	if commandName is "seek_relative" then
 		if (count of argv) < 2 then error "Missing seek distance"
@@ -195,7 +252,7 @@ on run argv
 	-- macOS MediaRemote, which Safari may drop while a YouTube tab continues
 	-- playing, and avoids changing the frontmost app just to send the "k" key.
 	if commandName is "playpause" then
-		set playPauseJS to "(() => { const p=document.getElementById('movie_player'),v=document.querySelector('video'); try { if(p&&typeof p.getPlayerState==='function'){ const s=p.getPlayerState(); if(s===1){p.pauseVideo();return 'paused';} if((s===0||s===5)&&typeof p.seekTo==='function')p.seekTo(0,true); p.playVideo();return 'playing'; } if(!v)return 'no-video'; if(v.paused||v.ended){if(v.ended)v.currentTime=0;const r=v.play();if(r&&typeof r.catch==='function')r.catch(()=>{});return 'playing';} v.pause();return 'paused'; } catch(e){return 'error:'+String(e); } })()"
+		set playPauseJS to "(() => { const videos=[...document.querySelectorAll('video')];const visible=v=>{const r=v.getBoundingClientRect();return r.width>0&&r.height>0&&r.bottom>0&&r.right>0&&r.top<innerHeight&&r.left<innerWidth;};const v=(location.pathname.startsWith('/shorts/')?videos.find(visible):null)||videos.find(v=>!v.paused&&!v.ended&&v.readyState>=2)||videos.find(visible)||videos.find(v=>v.readyState>=2)||videos[0]; const p=location.pathname.startsWith('/shorts/')?null:document.getElementById('movie_player');try { if(!v)return 'no-video';if(!v.paused&&!v.ended){v.pause();if(p&&typeof p.pauseVideo==='function')p.pauseVideo();return 'paused';}if(v.ended)v.currentTime=0;if(typeof window!=='undefined')window.__nagmenuManualPlay?.allow(v);if(p&&typeof p.playVideo==='function'){p.playVideo();}else{const r=v.play();if(r&&typeof r.catch==='function')r.catch(()=>{});}return 'playing'; }catch(e){return 'error:'+String(e);} })()"
 		return my javascript_on_target(targetParts, playPauseJS)
 	end if
 
@@ -205,7 +262,7 @@ on run argv
 	-- user-like keystroke to *enter* fullscreen, so that path falls through to
 	-- the focused-key handling below.
 	if commandName is "fullscreen" then
-		set fullscreenProbeJS to "(() => { const v=document.querySelector('video'),p=document.getElementById('movie_player'); return !!(document.fullscreenElement||document.webkitFullscreenElement||(v&&v.webkitDisplayingFullscreen)||(p&&p.classList.contains('ytp-fullscreen'))); })()"
+		set fullscreenProbeJS to my fullscreen_probe_js()
 		set isFullscreen to my javascript_on_target(targetParts, fullscreenProbeJS)
 		if isFullscreen then
 			set exitFullscreenJS to "(() => { const v=document.querySelector('video'),b=document.querySelector('.ytp-fullscreen-button'); try { if(document.fullscreenElement&&document.exitFullscreen){document.exitFullscreen();return 'fullscreen:off';} if(document.webkitFullscreenElement&&document.webkitExitFullscreen){document.webkitExitFullscreen();return 'fullscreen:off';} if(v&&v.webkitDisplayingFullscreen&&v.webkitExitFullscreen){v.webkitExitFullscreen();return 'fullscreen:off';} if(b){b.click();return 'fullscreen:off';} } catch(e){return 'fullscreen:error';} return 'fullscreen:not-active'; })()"

@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -69,7 +70,7 @@ OMDB_API_KEY=test-only
         timeout=10,
     )
     assert duplicate.returncode == 1, duplicate
-    assert f"already running as PID {process.pid}" in duplicate.stderr, duplicate.stderr
+    assert "already running" in duplicate.stderr, duplicate.stderr
 
     process.terminate()
     process.wait(timeout=10)
@@ -87,4 +88,35 @@ OMDB_API_KEY=test-only
     assert legacy_duplicate.returncode == 1, legacy_duplicate
     assert f"already running as PID {os.getpid()}" in legacy_duplicate.stderr
 
-print("Passed JSON lock ownership, duplicate exclusion, cleanup, and legacy migration checks.")
+# Exercise the production cleanup against aged files without running media or HA.
+with tempfile.TemporaryDirectory() as temp:
+    cache = Path(temp) / "cache"
+    old_paths = [
+        cache / "nowplaying.lock" / "lock.json",
+        cache / "nowplaying.lock" / "pid",
+        cache / "nagbot-computer-agent.lock" / "pid",
+        cache / "browser-inventory.lock" / "pid",
+        cache / "microphone-mute.lock" / "guard",
+        cache / "music_artwork" / "expired.jpg",
+    ]
+    for path in old_paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("keep process ownership; expire artwork")
+        old = time.time() - 3 * 24 * 60 * 60
+        os.utime(path, (old, old))
+    fresh = cache / "music_artwork" / "fresh.jpg"
+    fresh.write_text("current artwork")
+    source = (ROOT / "NowPlaying.sh").read_text()
+    function = re.search(r"^cleanup_cache\(\) \{\n.*?^\}", source, re.M | re.S)
+    assert function, "production cache cleanup function missing"
+    subprocess.run(
+        ["bash", "-c", function.group(0) + '\nCACHE_ROOT="$1"\nMUSIC_ART_CACHE="$CACHE_ROOT/music_artwork"\nmkdir -p "$CACHE_ROOT/vlc_metadata"\ncleanup_cache', "check", str(cache)],
+        check=True,
+        timeout=10,
+    )
+    for path in old_paths[:-1]:
+        assert path.exists(), f"cache cleanup deleted a process lock: {path}"
+    assert not old_paths[-1].exists(), "expired artwork was not removed"
+    assert fresh.exists(), "fresh artwork was removed"
+
+print("Passed JSON lock ownership, duplicate exclusion, cleanup, legacy migration, and aged-lock retention checks.")

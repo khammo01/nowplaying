@@ -86,6 +86,20 @@ const canonicalResult=JSON.parse(eval(expressions[1]));
 if(canonicalResult.summary!==currentSummary)
  throw Error(JSON.stringify({case:'canonical-current-youtube-metadata',result:canonicalResult}));
 count++;
+// A paused native fullscreen video remains the selected target, without
+// falsely claiming it is playing. A normal paused background tab ranks lower.
+const pausedFullscreen={tagName:'VIDEO',duration:120,paused:true,ended:false,readyState:4,currentTime:15,playbackRate:1,webkitPresentationMode:'fullscreen'};
+document.querySelectorAll=()=>[pausedFullscreen];
+document.querySelector=()=>pausedFullscreen;
+window={};
+const pausedProbe=eval(expressions[0]).split('|');
+const pausedMetadata=JSON.parse(eval(expressions[1]));
+if(Number(pausedProbe[0])!==1000||pausedProbe[1]!=='0'||pausedMetadata.playing!==false)
+ throw Error(JSON.stringify({case:'paused-fullscreen-selection',pausedProbe,pausedMetadata}));
+pausedFullscreen.webkitPresentationMode='inline';
+const backgroundProbe=eval(expressions[0]).split('|');
+if(Number(backgroundProbe[0])!==0||backgroundProbe[1]!=='0')throw Error('ordinary paused background was selected');
+count+=2;
 // Non-YouTube pages supply semantic metadata without copying navigation text.
 location={hostname:'company.udemy.com',href:'https://company.udemy.com/course/security/learn/lecture/123#overview',pathname:'/course/security/learn/lecture/123',origin:'https://company.udemy.com'};
 const lectureMedia={tagName:'VIDEO',duration:338,paused:false,ended:false,readyState:4,currentTime:321,playbackRate:1};

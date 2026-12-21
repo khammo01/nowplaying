@@ -48,32 +48,24 @@ def youtube_detached(action: str) -> str:
     )
 
 
-def exact_youtube_resume() -> str:
-    """Resume one cached video and refresh only after Safari accepts play."""
+def exact_youtube_resume(mode: str = "play_selected_id") -> str:
+    """Use one serialized exact-ID worker and report its actual result to HA."""
     return (
         "video_id=$(/usr/bin/osascript -e 'tell application \"BetterTouchTool\" "
         "to get_string_variable \"youtube_video_id\"' 2>/dev/null)\n"
-        'mkdir -p "$HOME/NowPlaying/cache"\n'
-        # An exact-video switch can otherwise be followed by a second generic
-        # play/pause action from the same physical press. Keep the guard short
-        # enough that an intentional later press still behaves normally.
-        'print -r -- "$(( $(/bin/date +%s) + 3 ))" '
-        '>"$HOME/NowPlaying/cache/exact-youtube-handoff-until"\n'
-        '(\n'
-        f'  result=$(/usr/bin/osascript {ROOT}/youtube_control.applescript play_id "$video_id" 2>&1)\n'
-        '  print -r -- "$result" >>"$HOME/NowPlaying/cache/btt-media-actions.log"\n'
-        '  if [[ "$result" == OK\\|* ]]; then\n'
-        '    lock_file="$HOME/NowPlaying/cache/nowplaying.lock/lock.json"\n'
-        '    collector_pid=""\n'
-        '    if [[ -r "$lock_file" ]]; then\n'
-        "      collector_pid=$(/usr/bin/jq -r '.pid // empty' \"$lock_file\" 2>/dev/null)\n"
-        '    elif [[ -r "$HOME/NowPlaying/cache/nowplaying.lock/pid" ]]; then\n'
-        '      collector_pid=$(<"$HOME/NowPlaying/cache/nowplaying.lock/pid")\n'
-        '    fi\n'
-        '    [[ "$collector_pid" == <-> ]] && /bin/kill -USR1 "$collector_pid" 2>/dev/null || true\n'
-        '  fi\n'
-        ') </dev/null >/dev/null 2>&1 &!\n'
-        'print -r -- "queued"'
+        "resume_seconds=$(/usr/bin/osascript -e 'tell application \"BetterTouchTool\" "
+        "to get_string_variable \"youtube_resume_seconds\"' 2>/dev/null)\n"
+        + 'mkdir -p "$HOME/NowPlaying/cache"\n'
+        + 'print -r -- "$(( $(/bin/date +%s) + 3 ))" '
+        + '>"$HOME/NowPlaying/cache/exact-youtube-handoff-until"\n'
+        + detached(
+            f'if [[ -x {ROOT}/youtube_exact_action.sh ]]; then\n'
+            f'  {ROOT}/youtube_exact_action.sh {mode} "$video_id" "$resume_seconds"\n'
+            'else\n'
+            '  print -r -- "ERROR|Update NowPlaying on this Mac before using exact video commands"\n'
+            "  /usr/bin/osascript -e 'display notification \"Update NowPlaying on this Mac to enable exact Resume and Close.\" with title \"NowPlaying update needed\"'\n"
+            'fi'
+        )
     )
 
 
@@ -103,6 +95,7 @@ COMMANDS = {
     "mac_mini_previous_song": READ_SOURCE + f'{ROOT}/media_command_queue.py previous "$source"',
     "mac_studio_open_youtube": youtube_detached("open"),
     "mac_youtube_play": youtube_detached("play"),
+    "mac_mini_next_youtube_tab": youtube_detached("next"),
     "mac_youtube_surprise_me": youtube_detached("surprise"),
     "mac_mini_play_apple_music_playlist": (
         "station=$(/usr/bin/osascript -e 'tell application \"BetterTouchTool\" "
@@ -147,6 +140,7 @@ COMMANDS = {
 }
 
 NEW_TRIGGERS = {
+    "mac_youtube_pause_all": detached(f"/usr/bin/osascript {ROOT}/youtube_control.applescript pause_all"),
     "work_mac_hidock_volume_up": '"$HOME/NowPlaying/hidock_volume.sh" +5',
     "work_mac_hidock_volume_down": '"$HOME/NowPlaying/hidock_volume.sh" -5',
     "mac_youtube_home": youtube_detached("home"),
@@ -163,17 +157,17 @@ NEW_TRIGGERS = {
         f"/usr/bin/osascript {ROOT}/teams_toggle_mute.applescript"
     ),
     "media_controller_refresh_teams_mute_state": detached(
-        f"/usr/bin/osascript {ROOT}/teams_mute_state.applescript"
+        # Synced BTT settings may reach the other Mac before its source update.
+        f"if [[ -f {ROOT}/microphone_mute_read.py ]]; then\n"
+        f"  /usr/bin/python3 {ROOT}/microphone_mute_read.py\n"
+        "else\n"
+        f"  /usr/bin/osascript {ROOT}/teams_mute_state.applescript\n"
+        "fi"
     ),
-    "mac_youtube_play_cached": exact_youtube_resume(),
-    # Both Macs receive the same exact-video fast path. Home Assistant's
-    # Next Video script already calls this name, and queue selections use it
-    # as well. Keeping the legacy cached alias preserves older dashboards.
-    "mac_youtube_play_selected": exact_youtube_resume(),
+    "mac_youtube_play_cached": exact_youtube_resume("play_selected_id"),
+    "mac_youtube_play_selected": exact_youtube_resume("play_selected_id"),
+    "mac_youtube_close_selected": exact_youtube_resume("close_id"),
     "mac_youtube_resolve_conflict": youtube_conflict_target(),
-    "mac_youtube_pause_all": detached(
-        f"/usr/bin/osascript {ROOT}/youtube_control.applescript pause_all"
-    ),
     "media_controller_set_input_volume": (
         "target=$(/usr/bin/osascript -e 'tell application \"BetterTouchTool\" "
         "to get_string_variable \"meeting_input_volume\"' 2>/dev/null)\n"

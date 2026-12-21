@@ -46,6 +46,18 @@ for dependency in jq python3 curl osascript perl git; do
     command -v "$dependency" >/dev/null || { echo "Missing dependency: $dependency" >&2; exit 1; }
 done
 
+# Hold a kernel lock before inspecting the diagnostic PID directory. Never unlink
+# this inode: replacing it would allow two owners to lock different files.
+# Keep FD 9 across exec-based restarts; $$ is unchanged by exec.
+if [[ "${NOWPLAYING_LOCK_OWNER:-}" != "$$" ]]; then
+    exec 9>"$NOWPLAYING_ROOT/.nowplaying-instance.lock"
+    if ! perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or exit 1' <&9; then
+        echo "NowPlaying is already running (instance lock held); exiting." >&2
+        exit 1
+    fi
+    export NOWPLAYING_LOCK_OWNER="$$"
+fi
+
 # The lock directory is atomic; lock.json makes the owner and start context
 # inspectable while retaining read support for the legacy plain-text PID file.
 LOCK_FILE="$LOCK_DIR/lock.json"
@@ -99,7 +111,6 @@ with open(temporary, "w", encoding="utf-8") as handle:
     handle.write("\n")
 os.replace(temporary, path)
 PY
-trap 'cleanup_lock; echo "Received termination signal, exiting..."; exit 0' SIGTERM SIGINT
 sleep_pid=""; browser_pid=""; inventory_pid=""; immediate_poll_requested="false"
 request_immediate_poll() {
     # Coalesce media events. Wake a sleeping poller, but let an in-flight
@@ -108,12 +119,15 @@ request_immediate_poll() {
     [[ -n "${sleep_pid:-}" ]] && kill "$sleep_pid" 2>/dev/null || true
 }
 trap request_immediate_poll SIGUSR1
+RUN_TMP=$(mktemp -d "${TMPDIR:-/tmp}/nowplaying.$$.XXXXXX") || exit 1
+export NOWPLAYING_MUSIC_ARTWORK="$RUN_TMP/music_artwork.jpg"
 cleanup_instance() {
     if [[ -n "$browser_pid" ]]; then
         kill "$browser_pid" 2>/dev/null || true
         wait "$browser_pid" 2>/dev/null || true
     fi
     cleanup_lock
+    rm -rf "$RUN_TMP"
 }
 trap 'exit 0' SIGTERM SIGINT
 trap cleanup_instance EXIT
@@ -122,6 +136,7 @@ wait_for_command_or_timeout() {
     local wait_seconds="${1%%.*}" key_pressed=""
     [[ "$wait_seconds" =~ ^[0-9]+$ ]] || wait_seconds=1
     (( wait_seconds >= 1 )) || wait_seconds=1
+    local wait_started=$SECONDS wait_remaining
     if IFS= read -r -n 1 -t "$wait_seconds" key_pressed; then
         case "$key_pressed" in
             ''|r|R)
@@ -130,7 +145,7 @@ wait_for_command_or_timeout() {
             x|X)
                 echo ""
                 echo "Restarting NowPlaying..."
-                cleanup_lock
+                cleanup_instance
                 exec /bin/bash "$NOWPLAYING_ROOT/NowPlaying.sh"
                 ;;
             q|Q)
@@ -140,6 +155,16 @@ wait_for_command_or_timeout() {
                 exit 0
                 ;;
         esac
+    elif [[ ! -t 0 && "$immediate_poll_requested" != "true" ]]; then
+        # Closed background stdin returns EOF immediately. Keep the same poll
+        # delay as a terminal, while allowing SIGUSR1 to wake this sleep.
+        wait_remaining=$((wait_seconds - (SECONDS - wait_started)))
+        if (( wait_remaining > 0 )); then
+            /bin/sleep "$wait_remaining" &
+            sleep_pid=$!
+            wait "$sleep_pid" 2>/dev/null || true
+            sleep_pid=""
+        fi
     fi
 }
 # Timing & Thresholds
@@ -170,6 +195,8 @@ playback_speed="1.0"; playback_position_percent=0; volume_percent=0; progress_ba
 music_shuffle_enabled="false"; music_shuffle_available="false"; music_next_track=""
 btt_track=""; btt_artist=""; btt_album=""; btt_app_name=""; btt_bundle_id=""; btt_parent_bundle_id=""; btt_duration_sec=0; btt_media_source="mediaremote"
 quicklook_media_kind=""
+# Source lifetime is distinct from the short Paused label and HA resume timeout.
+media_source_present="null"; resume_source_url=""; last_emitted_source_present=""
 
 
 # ============================================================
@@ -196,7 +223,10 @@ meeting_state="unknown"; last_meeting_check_epoch=0
 music_poll_ms=0; browser_poll_ms=0; vlc_poll_ms=0; ha_network_ms=0; loop_work_ms=0; sleep_ms=0; profile_music_ms=0
 profile_browser_ms=0; profile_vlc_ms=0; profile_ha_network_ms=0; profile_sleep_ms=0
 
-nowplaying_updated_epoch=$(git -C "$NOWPLAYING_ROOT" log -1 --format=%ct 2>/dev/null || printf '0')
+# Runtime source age, not the Git commit date or process start.
+nowplaying_updated_epoch=$(/usr/bin/stat -f %m     "$NOWPLAYING_ROOT/NowPlaying.sh"     "$NOWPLAYING_ROOT/scripts/nagbot_computer_agent.sh"     "$NOWPLAYING_ROOT/scripts/nca_plugins/session_state.sh" 2>/dev/null |
+    awk '$1>latest { latest=$1 } END { print latest+0 }')
+nowplaying_update_status="Update not checked"
 
 nowplaying_updated_relative() {
     local updated="${nowplaying_updated_epoch:-0}" now delta value unit
@@ -286,10 +316,12 @@ ensure_nagbot_computer_agent() {
     if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
         return
     fi
-    # Keep an existing helper when stale ownership metadata has been removed.
+    # A removed/stale lock directory must not turn a still-running agent into
+    # an orphan and start another copy. This also repairs older duplicate-agent
+    # states without making the one-second activity poll more expensive.
     pgrep -f "[/]scripts/nagbot_computer_agent\.sh" >/dev/null 2>&1 && return
     nohup "$NOWPLAYING_ROOT/scripts/nagbot_computer_agent.sh" \
-        >"$CACHE_ROOT/nagbot-computer-agent.log" 2>&1 &
+        >"$CACHE_ROOT/nagbot-computer-agent.log" 2>&1 9>&- &
 }
 read_local_activity() {
     local json previous updated now
@@ -358,8 +390,8 @@ clean_track_name() {
 }
 send_artwork() {
     local source_file="$1" hash remote_temp controller_remote_temp source_slug source_remote_temp controller_source_remote_temp
-    local publish_file="/tmp/nowplaying_artwork_publish.jpg"
-    local controller_file="/tmp/nowplaying_artwork_controller.jpg"
+    local publish_file="$RUN_TMP/nowplaying_artwork_publish.jpg"
+    local controller_file="$RUN_TMP/nowplaying_artwork_controller.jpg"
     # Keep a source-specific copy so a non-selected Mac cannot overwrite the
     # artwork paired with Home Assistant's selected title/last-track record.
     source_slug=$(printf '%s' "$SOURCE_DEVICE" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
@@ -406,7 +438,7 @@ draw_startup_screen() {
     printf '\n\n\n\n\n\n\n'
     echo "  -------------------------------------------------------------------"
     echo "     Last Polled Time: --:--:--.--- | Check Interval: --"; echo "     Last HA Update Time: --:--:--.---"
-    echo "     Updated $(nowplaying_updated_relative) | Up to date"; echo ""
+    echo "     Updated $(nowplaying_updated_relative) | $nowplaying_update_status"; echo ""
 }
 
 
@@ -415,12 +447,14 @@ draw_startup_screen() {
 # ============================================================
 
 cleanup_cache() {
-    find "$CACHE_ROOT" -type f -mtime +1 -delete 2>/dev/null
+    # Locks and live activity caches are not expendable artwork. Deleting an old
+    # owner record previously made a running process look abandoned.
+    find "$MUSIC_ART_CACHE" "$CACHE_ROOT/vlc_metadata" -type f -mtime +1 -delete 2>/dev/null
 }
 
 check_for_self_update() {
     local now rc
-    [[ "$NOWPLAYING_AUTO_UPDATE_ENABLED" == "true" ]] || return 0
+    [[ "$NOWPLAYING_AUTO_UPDATE_ENABLED" == "true" ]] || { nowplaying_update_status="Auto-update off"; return 0; }
     [[ -x "$NOWPLAYING_ROOT/scripts/self_update.sh" ]] || return 0
     [[ "$NOWPLAYING_AUTO_UPDATE_INTERVAL" =~ ^[0-9]+$ ]] || NOWPLAYING_AUTO_UPDATE_INTERVAL=3600
     now=$(epoch_now)
@@ -430,8 +464,13 @@ check_for_self_update() {
     last_auto_update_check="$now"
     "$NOWPLAYING_ROOT/scripts/self_update.sh"
     rc=$?
+    case "$rc" in
+        0) nowplaying_update_status="Up to date" ;;
+        11) nowplaying_update_status="Local changes · auto-update deferred" ;;
+        *) nowplaying_update_status="Update not verified" ;;
+    esac
     if (( rc == 10 )); then
-        cleanup_lock
+        cleanup_instance
         exec "$NOWPLAYING_ROOT/NowPlaying.sh"
     fi
     return 0
@@ -444,7 +483,7 @@ check_for_self_update() {
 
 download_youtube_thumbnail() {
     local requested_video_id="$1"
-    local temp_file="/tmp/youtube_artwork.jpg"; local size u; local -a urls=(
+    local temp_file="$RUN_TMP/youtube_artwork.jpg"; local size u; local -a urls=(
         "https://img.youtube.com/vi/${requested_video_id}/maxresdefault.jpg"
         "https://img.youtube.com/vi/${requested_video_id}/sddefault.jpg"
         "https://img.youtube.com/vi/${requested_video_id}/hqdefault.jpg"
@@ -471,7 +510,7 @@ download_youtube_thumbnail() {
 
 download_generic_artwork() {
     local image_url="$1"
-    local temp_file="/tmp/nowplaying_generic_artwork.jpg"
+    local temp_file="$RUN_TMP/nowplaying_generic_artwork.jpg"
     [[ -n "$image_url" ]] || return 1
     curl -L -s --fail "$image_url" -o "$temp_file" || return 1
     [[ -s "$temp_file" ]] || return 1
@@ -482,25 +521,47 @@ enrich_vlc_episode_json() {
     local json="$1" parsed raw series season episode episode_title cache_key cache_file
     local show_json show_id episode_json seasons_json season_json poster summary show_name episode_name genres year metadata
     local episode_code airdate airdate_display runtime rating episode_details
-    raw=$(jq -r '.raw_name // .filename_guess // ""' <<< "$json" 2>/dev/null)
-    parsed=$(python3 - "$raw" <<'PY'
+    # Prefer the real filename: VLC's embedded display name may be only the
+    # episode title. Preserve punctuation in human-readable release filenames.
+    raw=$(jq -r '.filename_guess // ""' <<< "$json" 2>/dev/null)
+    parsed=$(python3 - "$raw" "$(jq -r '.raw_name // ""' <<< "$json" 2>/dev/null)" <<'PY_EPISODE'
 import os, re, sys
-raw = os.path.splitext(os.path.basename(sys.argv[1]))[0]
-m = re.search(r'(?i)^(.*?)[\s._-]+s(\d{1,2})e(\d{1,2})(?:[\s._-]+(.*))?$', raw)
-if m:
-    clean = lambda s: re.sub(r'\s+', ' ', re.sub(r'[._-]+', ' ', s or '')).strip()
-    series = re.sub(r'\s*\((?:19|20)\d{2}\)\s*$', '', clean(m.group(1))).strip()
-    print('\x1f'.join((series, str(int(m.group(2))), str(int(m.group(3))), clean(m.group(4)))))
-PY
+for candidate in sys.argv[1:]:
+    raw = os.path.basename(candidate)
+    raw = re.sub(r'(?i)\.(?:mkv|mp4|m4v|avi|mov|wmv|webm|ts)$', '', raw)
+    m = re.fullmatch(r'(?is)(.*?)[\s._-]+s(\d{1,2})e(\d{1,3})(?:[\s._-]+(.*))?', raw)
+    if not m:
+        continue
+    def clean(value):
+        # Dots separate words in release-style names, but keep punctuation such
+        # as "Ava vs. Superintendent" when the filename uses spaced separators.
+        value = (value or '').replace('_', ' ')
+        if ' - ' not in raw:
+            value = value.replace('.', ' ')
+        return re.sub(r'\s+', ' ', value).strip(' ._-')
+    series = re.sub(r'\s*\((?:19|20)\d{2}\)\s*$', '', clean(m[1])).strip()
+    title = m[4] or ''
+    # Strip technical release metadata, not ordinary title parentheses.
+    title = re.split(r'(?i)[\s._-]*[\[(](?=(?:2160p|1080p|720p|480p|4k|web[- .]?dl|bluray)\b)', title)[0]
+    title = re.split(r'(?i)[\s._-]+(?:2160p|1080p|720p|480p|web[- .]?dl|bluray)\b', title)[0]
+    if series:
+        print('\x1f'.join((series, str(int(m[2])), str(int(m[3])), clean(title))))
+        break
+PY_EPISODE
     )
     [[ -n "$parsed" ]] || { printf '%s' "$json"; return; }
     IFS=$'\x1f' read -r series season episode episode_title <<< "$parsed"
     [[ -n "$series" && -n "$season" && -n "$episode" ]] || { printf '%s' "$json"; return; }
+    # Filename metadata must work even when TVMaze is unavailable. jq --arg
+    # keeps quotes, backslashes and Unicode valid rather than interpolating JSON.
+    json=$(jq -c --arg show "$series" --arg title "${episode_title:-$series}" \
+        --arg season "$season" --arg episode "$episode" \
+        '. + {channel:$show, title:$title, album:("Season " + $season + " · Episode " + $episode)}' <<< "$json")
 
     mkdir -p "$CACHE_ROOT/vlc_metadata"
     # Include a schema suffix so richer episode descriptions replace older
     # cached records that contained only the plot.
-    cache_key=$(printf '%s' "${series}|${season}|${episode}|episode-details-v2" | shasum -a 256 | awk '{print $1}')
+    cache_key=$(printf '%s' "${series}|${season}|${episode}|episode-details-v3" | shasum -a 256 | awk '{print $1}')
     cache_file="$CACHE_ROOT/vlc_metadata/${cache_key}.json"
     if [[ -s "$cache_file" ]]; then
         metadata=$(cat "$cache_file")
@@ -575,7 +636,7 @@ PY
 get_music_artwork() {
     local requested_artist="${1:-}"
     local requested_track="${2:-}"
-    local temp_file="/tmp/music_artwork.jpg"; local cache_file="" cache_key="" result="" clean_track=""
+    local temp_file="$RUN_TMP/music_artwork.jpg"; local cache_file="" cache_key="" result="" clean_track=""
     local itunes_json="" itunes_url="" mb_json="" release_id=""
     if [[ -n "$requested_artist" && -n "$requested_track" ]]; then
         cache_key=$(
@@ -593,7 +654,7 @@ get_music_artwork() {
 tell application "Music"
     try
         if player state is not stopped and (count of artworks of current track) > 0 then
-            set outFilePOSIX to "/tmp/music_artwork.jpg"
+            set outFilePOSIX to system attribute "NOWPLAYING_MUSIC_ARTWORK"
             set artData to data of artwork 1 of current track
             set f to open for access (POSIX file outFilePOSIX) with write permission
             set eof f to 0
@@ -809,7 +870,7 @@ parse_video_json() {
         jq -r '
             [
                 (.playing // false),
-                (.title // .track // .parsed_title // .raw_name // ""),
+                ([.title, .track, .parsed_title, .raw_name] | map(select(. != null and . != "")) | .[0] // ""),
                 (.channel // .artist // .director // "VLC"),
                 (.album // .writer // ""),
                 (.genre // ""),
@@ -841,12 +902,25 @@ parse_video_json() {
         parsed_duration parsed_position parsed_url parsed_video_id parsed_thumbnail parsed_playlist parsed_view_count parsed_published_date parsed_subscriber_count <<< "$row"
     youtube_playing="$parsed_playing"; normalize_bools youtube_playing
     if [[ "$youtube_playing" == "true" ]]; then
+        resume_source_url="$parsed_url"
+    fi
+    # VLC still reports its loaded item while paused. Retain that identity for
+    # HA resume/paused cards, including a cold start, but do not let an old
+    # paused VLC window replace the most recently selected other source.
+    if [[ "$youtube_playing" == "true" ]] ||
+       [[ "$source_kind" == "vlc" && "$music_playing" != "true" &&
+          ( -z "$media_source" || "$media_source" == "vlc" ) &&
+          ( -n "$parsed_track" || -n "$parsed_url" ) ]]; then
         media_source="$source_kind"
         track="$parsed_track"; artist="$parsed_artist"; album="$parsed_album"; genre="$parsed_genre"
         year="$parsed_year"; summary="$parsed_summary"; description="$parsed_description"; playback_speed="${parsed_speed:-1.0}"
         duration_sec="$parsed_duration"; currentTime="$parsed_position"; url="$parsed_url"; video_id="$parsed_video_id"
         thumbnail_url="$parsed_thumbnail"; playlist_name="$parsed_playlist"; view_count="$parsed_view_count"
         published_date="$parsed_published_date"; subscriber_count="$parsed_subscriber_count"; normalize_ints duration_sec currentTime
+        if [[ "$source_kind" == "vlc" && "$youtube_playing" != "true" ]]; then
+            [[ -n "$track" ]] || track="${url##*/}"
+            snapshot_last_known_media
+        fi
     fi
 }
 
@@ -1172,6 +1246,44 @@ build_progress_bar() {
 # Media Status Resolution
 # ============================================================
 
+# A fresh inventory proves that a browser target still exists. Failed/stale
+# inventories are unknown, not evidence that a user closed the source.
+refresh_media_source_presence() {
+    local previous="$media_source_present" presence_source="$media_source"
+    # Retain only source identity across a collector restart, not a new pause
+    # timestamp. Home Assistant remains authoritative for the resume timeout.
+    if [[ -z "$presence_source" && -s "$CACHE_ROOT/resume-source.json" ]]; then
+        presence_source=$(jq -r '.source // ""' "$CACHE_ROOT/resume-source.json")
+        resume_source_url=$(jq -r '.url // ""' "$CACHE_ROOT/resume-source.json")
+    fi
+    if [[ "$music_playing" == "true" || "$youtube_playing" == "true" ]]; then
+        jq -n --arg source "$media_source" --arg url "$resume_source_url" \
+            --argjson inventory "$(cat "$CACHE_ROOT/browser-inventory.json" 2>/dev/null || printf '{}')" \
+            '{source:$source,url:$url} + (($inventory.tabs // [] | map(select(.url == $url)) | first // {}) | {browser,window_id})' > "$CACHE_ROOT/resume-source.json.tmp"
+        mv "$CACHE_ROOT/resume-source.json.tmp" "$CACHE_ROOT/resume-source.json"
+    fi
+    if [[ "$music_playing" == "true" || "$youtube_playing" == "true" ]]; then
+        media_source_present=true
+    elif [[ "$presence_source" == "youtube" ]]; then
+        media_source_present=$(python3 "$NOWPLAYING_ROOT/scripts/media_source_present.py" \
+            "$CACHE_ROOT/browser-inventory.json" "$resume_source_url" "$CACHE_ROOT/resume-source.json" 2>/dev/null || printf null)
+    elif [[ "$presence_source" == "vlc" ]]; then
+        if ! pgrep -x VLC >/dev/null 2>&1; then
+            media_source_present=false
+        elif [[ -n "${vlc_json:-}" ]]; then
+            media_source_present=$(jq -r 'if (.media_path // "") != "" then true
+                elif (.omdb_error // .probe_error // "") == "No media loaded" then false
+                else null end' <<< "$vlc_json" 2>/dev/null || printf null)
+        else
+            media_source_present=null
+        fi
+    else
+        media_source_present=null
+    fi
+    [[ "$media_source_present" == true || "$media_source_present" == false ]] || media_source_present=null
+    [[ "$media_source_present" == "$previous" ]] || force_emit_this_poll=true
+}
+
 resolve_media_status() {
     if [[ "$media_source" == "quicklook" && "$quicklook_media_kind" == "music" ]]; then
         media_status="Music"
@@ -1410,12 +1522,25 @@ emit_home_assistant() {
     if [[ "$reported_volume" =~ ^[0-9]+$ ]]; then
         volume_percent="$reported_volume"
     fi
+    [[ "$volume_percent" =~ ^[0-9]+$ ]] || volume_percent=0
+    (( volume_percent < 0 )) && volume_percent=0
+    (( volume_percent > 100 )) && volume_percent=100
     normalize_ints idle_duration playback_position_percent volume_percent duration_sec currentTime youtube_video_count high_score
     normalize_bools youtube_playing music_playing
     sanitize_vars track artist album genre year summary description view_count published_date subscriber_count media_status media_source currentTimehms duration_hms playback_speed playlist_name progress_bar_full url video_id thumbnail_url artwork_version
     local payload; local resp_file="/tmp/nowplaying_ha_resp.txt"; local http_code
     local reported_video_playing="$youtube_playing"
     [[ "$media_status" == "Video" ]] && reported_video_playing="true"
+    # Fullscreen is explicit telemetry, never inferred from video playback.
+    local reported_fullscreen=false
+    if [[ "$reported_video_playing" == "true" ]]; then
+        if [[ "$media_source" == "youtube" ]]; then
+            reported_fullscreen=$(jq -r '(.fullscreenish // false) == true' <<< "${browser_json:-null}" 2>/dev/null || printf false)
+        elif [[ "$media_source" == "vlc" ]] && pgrep -x VLC >/dev/null 2>&1; then
+            reported_fullscreen=$(osascript -e 'if application "VLC" is running then tell application "VLC" to return «property pFsC»' 2>/dev/null || printf false)
+        fi
+    fi
+    [[ "$reported_fullscreen" == "true" ]] || reported_fullscreen=false
     local reported_youtube_playing="$youtube_playing"
     [[ "$media_source" == "youtube" ]] || reported_youtube_playing="false"
     local youtube_queue='[]'
@@ -1469,14 +1594,16 @@ emit_home_assistant() {
             --arg view_count "$view_count" --arg published_date "$published_date" --arg subscriber_count "$subscriber_count" \
             --arg media_status "$media_status" --arg currentTime "$currentTimehms" --arg duration "$duration_hms" --arg playback_speed "$playback_speed" \
             --arg playlist "$playlist_name" --arg progress_bar_full "$progress_bar_full" --arg url "$url" --arg video_id "$video_id" --arg thumbnail "$thumbnail_url" --arg artwork_version "$artwork_version" --arg artwork_url "$artwork_url" --arg controller_artwork_url "$controller_artwork_url" \
+            --argjson media_source_present "$media_source_present" \
             --argjson schema_version "$PAYLOAD_SCHEMA_VERSION" \
             --argjson idle_duration "$idle_duration" --argjson playback_position_percent "$playback_position_percent" --argjson video_playing "$reported_video_playing" --argjson youtube_playing "$reported_youtube_playing" \
             --argjson volume_percent "$volume_percent" \
             --argjson youtube_queue "$youtube_queue" \
             --argjson youtube_playing_tabs "$youtube_playing_tabs" \
             --argjson music_app_playing "$music_playing" --argjson music_shuffle_enabled "$music_shuffle_enabled" --argjson music_shuffle_available "$music_shuffle_available" --arg music_next_track "$music_next_track" --argjson total_videos_watched "$youtube_video_count" --argjson high_score "$high_score" \
-            --argjson video_duration "$duration_sec" '
+            --argjson video_fullscreen "$reported_fullscreen" --argjson video_duration "$duration_sec" '
             {
+                media_source_present: $media_source_present,
                 schema_version: $schema_version,
                 event_id: $event_id,
                 source_device: $source_device,
@@ -1505,6 +1632,7 @@ emit_home_assistant() {
                 volume_percent: $volume_percent,
                 playback_speed: $playback_speed,
                 video_playing: $video_playing,
+                video_fullscreen: $video_fullscreen,
                 youtube_playing: $youtube_playing,
                 music_app_playing: $music_app_playing,
                 music_shuffle_enabled: $music_shuffle_enabled,
@@ -1691,7 +1819,7 @@ emit_cli() {
     echo "  -------------------------------------------------------------------"
     printf "     Poll %-8s | HA %-8s | Every %ss\n" \
         "$poll_time_seconds" "$ha_time_seconds" "$next_check_interval"
-    printf "     Updated %s | Up to date\n" "$(nowplaying_updated_relative)"
+    printf "     Updated %s | %s\n" "$(nowplaying_updated_relative)" "${nowplaying_update_status:-Update not checked}"
     # printf "     Timing: Music %dms | Browser %dms | VLC %dms | HA %dms | Sleep %dms\n" "$profile_music_ms" "$profile_browser_ms" "$profile_vlc_ms" "$profile_ha_network_ms" "$profile_sleep_ms"
     echo "     [Return/R] Refresh     [X] Restart     [Q] Quit"
 }
@@ -1827,14 +1955,9 @@ while true; do
                     bounded_osascript 12 "$NOWPLAYING_ROOT/VLC_nowplaying.applescript" 2>/dev/null
             )
             vlc_json=$(enrich_vlc_episode_json "$vlc_json")
-            if [[ -n "$vlc_json" ]]; then
-                # A VLC win replaces browser-specific fields rather than inheriting
-                # metadata from the last YouTube item.
-                track=""; artist=""; album=""; genre=""; year=""; summary=""; description=""
-                view_count=""; published_date=""; subscriber_count=""; playlist_name=""
-                video_id=""; thumbnail_url=""; url=""
-                parse_video_json "$vlc_json" "vlc"
-            fi
+            # The parser replaces every field only when VLC wins selection.
+            # Clearing here erased the known item on every paused VLC sample.
+            [[ -z "$vlc_json" ]] || parse_video_json "$vlc_json" "vlc"
             if [[ -s "$CACHE_ROOT/vlc-playback-speed" ]]; then
                 playback_speed=$(cat "$CACHE_ROOT/vlc-playback-speed")
             fi
@@ -1854,6 +1977,8 @@ while true; do
     if [[ "$youtube_playing" == "true" ]]; then
         debugecho "DEBUG Video source url=$url"; debugecho "DEBUG Video source id=$video_id"
         debugecho "DEBUG Video source thumbnail=$thumbnail_url"
+    elif [[ "$media_source" == "vlc" && "$music_playing" != "true" && -n "$track" ]]; then
+        debugecho "DEBUG Retaining known paused VLC identity."
     else
         url=""; video_id=""; thumbnail_url=""; playlist_name=""; debugecho "DEBUG Video source not playing."
     fi
@@ -1874,6 +1999,7 @@ while true; do
     printf -v currentTimehms '%02d:%02d' $(( currentTime / 60 )) $(( currentTime % 60 ))
     printf -v duration_hms '%02d:%02d' $(( duration_sec / 60 )) $(( duration_sec % 60 ))
     build_progress_bar "$playback_position_percent"
+    refresh_media_source_presence
     normalize_state "$loop_now_epoch"
     choose_check_interval
     current_calendar_year=$(date '+%Y')

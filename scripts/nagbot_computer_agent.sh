@@ -13,6 +13,7 @@ mkdir -p "$CACHE_ROOT"
 [[ -r "$CONFIG_FILE" ]] || exit 1
 # shellcheck disable=SC1090
 source "$CONFIG_FILE"
+export NCA_REGISTRY_DISPLAY_FALLBACK
 : "${HA_BASE_URL:?Set HA_BASE_URL in config.local.sh}"
 : "${BEARER_TOKEN:?Set BEARER_TOKEN in config.local.sh}"
 SOURCE_DEVICE="${SOURCE_DEVICE:-$(scutil --get ComputerName 2>/dev/null || hostname -s)}"
@@ -37,6 +38,9 @@ cleanup_agent_lock() {
 trap cleanup_agent_lock EXIT
 trap 'exit 0' INT TERM
 
+# The loaded code only changes on agent restart; do not walk Git every heartbeat.
+nowplaying_version=$(git -C "$ROOT" describe --always --dirty 2>/dev/null || printf unknown)
+agent_version="$nowplaying_version"
 last_signature=""; last_emit=0
 while true; do
   now=$(date +%s)
@@ -50,6 +54,7 @@ while true; do
   fi
   session=$("$ROOT/scripts/nca_plugins/session_state.sh" 2>/dev/null || printf '{}')
   jq -e . >/dev/null 2>&1 <<<"$session" || session='{}'
+  lg_connected=$(jq -c 'if (.lg_connected|type)=="boolean" then .lg_connected else null end' <<<"$session")
   locked=$(jq -r '.locked // false' <<<"$session")
   screen_off=$(jq -r '.display_asleep // false' <<<"$session")
   idle_seconds=$(jq -r '.idle_seconds // 0' <<<"$session")
@@ -64,20 +69,19 @@ while true; do
   if [[ "$nowplaying_pid" =~ ^[0-9]+$ ]] && (( nowplaying_pid > 0 )) && kill -0 "$nowplaying_pid" 2>/dev/null; then
     nowplaying_running=true
   fi
-  nowplaying_version=$(git -C "$ROOT" describe --always --dirty 2>/dev/null || printf unknown)
-  agent_version="$nowplaying_version"
   sent_at=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
   payload=$(jq -nc \
     --arg source_device "$SOURCE_DEVICE" --arg sent_at "$sent_at" --arg reason "$reason" \
     --arg agent_version "$agent_version" --arg nowplaying_version "$nowplaying_version" \
     --argjson in_use "$in_use" --argjson locked "$locked" --argjson screen_off "$screen_off" \
+    --argjson lg_connected "$lg_connected" \
     --argjson idle "$idle" --argjson idle_seconds "$idle_seconds" \
     --argjson nowplaying_running "$nowplaying_running" --argjson updated_epoch "$now" \
     '{schema_version:1,source_device:$source_device,sent_at:$sent_at,updated_epoch:$updated_epoch,
       in_use:$in_use,active:$in_use,idle:$idle,idle_seconds:$idle_seconds,locked:$locked,
       screen_off:$screen_off,screensaver:$locked,sleeping:$screen_off,fast_user_switched:false,
       terminating:false,reason:$reason,agent_version:$agent_version,
-      detector_plugins:{session_state:{status:"ok",locked:$locked,screen_off:$screen_off,idle_seconds:$idle_seconds}},
+      detector_plugins:{session_state:{status:"ok",lg_connected:$lg_connected,locked:$locked,screen_off:$screen_off,idle_seconds:$idle_seconds}},
       tools:{nowplaying:{running:$nowplaying_running,suspended:($in_use|not),version:$nowplaying_version}}}' )
   tmp="$STATE_FILE.tmp.$$"; printf '%s\n' "$payload" > "$tmp" && mv "$tmp" "$STATE_FILE"
   signature=$(jq -c 'del(.sent_at,.updated_epoch,.tools.nowplaying.version,.agent_version)' <<<"$payload")

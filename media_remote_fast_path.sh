@@ -122,13 +122,12 @@ case "$effective_bundle_id" in
         ;;
 esac
 
-# Safari changes its MediaRemote owner when the user merely foregrounds a
-# different YouTube tab. An idle or never-started foreground tab therefore
-# emits a provisional "paused" edge even while another tab is still playing.
-# Wake the authoritative browser scan above, but do not publish that ambiguous
-# browser pause. The full scan will promptly publish a real pause when no tab
-# is playing, or retain the actual background-playing tab otherwise.
-if [[ "$media_source" == "browser" && "$playing" != "true" ]]; then
+# Browser MediaRemote records are not authoritative: Chrome/Safari can report
+# an editor, PWA, or merely focused tab as playing, and can change owner when a
+# different tab is foregrounded. Wake the authoritative browser scan above,
+# but never publish browser metadata from this provisional path. The full tab
+# scanner verifies real playback and publishes both playing and paused state.
+if [[ "$media_source" == "browser" ]]; then
     exit 0
 fi
 
@@ -148,7 +147,13 @@ fi
 printf -v duration_hms '%02d:%02d' $(( duration_sec / 60 )) $(( duration_sec % 60 ))
 source_device="${SOURCE_DEVICE:-$(/usr/sbin/scutil --get ComputerName 2>/dev/null || /bin/hostname -s)}"
 event_id="${source_device}-mediaremote-$(/usr/bin/python3 -c 'import time; print(int(time.time() * 1000))')"
-volume_percent=$(/usr/bin/python3 "$root/media_volume_read.py" 2>/dev/null || printf '0')
+volume_percent="${NOWPLAYING_VOLUME_PERCENT:-}"
+if [[ -z "$volume_percent" ]]; then
+    volume_percent=$(/usr/bin/python3 "$root/media_volume_read.py" 2>/dev/null || printf '0')
+fi
+[[ "$volume_percent" =~ ^[0-9]+$ ]] || volume_percent=0
+(( volume_percent < 0 )) && volume_percent=0
+(( volume_percent > 100 )) && volume_percent=100
 
 payload=$(/usr/bin/jq -n \
     --argjson schema_version 2 \

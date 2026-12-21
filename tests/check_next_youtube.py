@@ -31,7 +31,7 @@ assert 'youtube_playing_tabs' in collector, 'Collector must publish all actively
 assert 'thumbnail_url' in collector, 'Conflict candidates must include hardware-display thumbnails'
 play_video_id = control_source[control_source.index('on play_video_id('):control_source.index('end play_video_id')]
 assert 'repeat with wi from 1 to count of windows' in play_video_id, 'Queued launches must recover from stale cached window indices'
-assert 'liveURL contains videoID' in play_video_id, 'Queued launches must relocate the requested video by its stable ID'
+assert 'my url_video_id(liveURL) is videoID' in play_video_id, 'Queued launches must relocate the requested video by its stable ID'
 play_target = control_source[control_source.index('on play_target('):control_source.index('end play_target')]
 assert play_target.index('my pause_competing_media()') < play_target.index('set current tab of w to t'), 'Competing media must pause before selecting a queued Safari tab'
 assert play_target.index('my pause_competing_media()') < play_target.index('set active tab index of w to index of t'), 'Competing media must pause before selecting a queued Chrome tab'
@@ -94,3 +94,9 @@ with tempfile.TemporaryDirectory() as temp:
     applescript = Path(temp) / 'selection.applescript'
     applescript.write_text(helpers+harness)
     subprocess.run(['osascript', str(applescript)], check=True)
+
+# A static VLC tell makes osascript compilation launch the closed app before
+# any runtime guard can run. Resolve that dictionary only in the guarded string.
+assert '\ttell application "VLC"' not in control_source
+assert 'if application "VLC" is running then' in control_source
+print('Passed VLC compile-time no-launch structure check.')

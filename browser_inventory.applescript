@@ -53,7 +53,16 @@ on tab_json(browserName, windowID, windowIndex, tabIndex, tabURL, tabTitle, sele
 	return "{\"browser\":\"" & browserName & "\",\"window_id\":" & windowID & ",\"window_index\":" & windowIndex & ",\"tab_index\":" & tabIndex & ",\"url\":\"" & my escape_json(tabURL) & "\",\"title\":\"" & my escape_json(tabTitle) & "\",\"selected\":" & selectedTab & ",\"is_youtube_page\":" & youtubePage & ",\"is_youtube_video\":" & youtubeVideo & ",\"is_media_page\":" & mediaPage & ",\"media_metadata\":" & mediaMetadata & "}"
 end tab_json
 
-set youtubeMetadataScript to "(()=>{const p=window.ytInitialPlayerResponse||{};const d=p.videoDetails||{};const m=p.microformat?.playerMicroformatRenderer||{};const v=document.querySelector('video');const a=(document.querySelector('#owner #channel-name a,ytd-channel-name a,#channel-name a')?.textContent||d.author||m.ownerChannelName||'').trim();const n=Number(v?.duration||d.lengthSeconds||0);const playing=!!v&&!v.paused&&!v.ended&&v.readyState>=2;const paused=!!v&&v.paused&&!v.ended&&v.currentTime>0;const last=window.__nagmenuPlayback;const lastPlayback=last&&last.url===location.href?Number(last.at)||0:0;const sub=(document.querySelector('#owner-sub-count,#subscriber-count')?.textContent||'').trim();const desc=String(d.shortDescription||m.description?.simpleText||'').replace(/\\s+/g,' ').trim();return JSON.stringify({author:a,description:desc.slice(0,420),duration_sec:Number.isFinite(n)?Math.round(n):0,published_date:m.publishDate||m.uploadDate||'',view_count:String(d.viewCount||m.viewCount||''),subscriber_count:sub,playing,paused,last_playback_at_ms:lastPlayback})})()"
+set youtubeMetadataScript to "(()=>{const p=window.ytInitialPlayerResponse||{};const d=p.videoDetails||{};const m=p.microformat?.playerMicroformatRenderer||{};const videos=[...document.querySelectorAll('video')];const visible=v=>{const r=v.getBoundingClientRect();return r.width>0&&r.height>0&&r.bottom>0&&r.right>0&&r.top<innerHeight&&r.left<innerWidth;};const v=(location.pathname.startsWith('/shorts/')?videos.find(visible):null)||videos.find(v=>!v.paused&&!v.ended&&v.readyState>=2)||videos.find(visible)||videos.find(v=>v.readyState>=2)||videos[0];const a=(document.querySelector('#owner #channel-name a,ytd-channel-name a,#channel-name a')?.textContent||d.author||m.ownerChannelName||'').trim();const n=Number(v?.duration||d.lengthSeconds||0);const playing=!!v&&!v.paused&&!v.ended&&v.readyState>=2;const paused=!!v&&v.paused&&!v.ended&&v.currentTime>0;const last=window.__nagmenuPlayback;const lastPlayback=last&&last.url===location.href?Number(last.at)||0:0;const sub=(document.querySelector('#owner-sub-count,#subscriber-count')?.textContent||'').trim();const desc=String(d.shortDescription||m.description?.simpleText||'').replace(/\\s+/g,' ').trim();return JSON.stringify({author:a,description:desc.slice(0,420),duration_sec:Number.isFinite(n)?Math.round(n):0,published_date:m.publishDate||m.uploadDate||'',view_count:String(d.viewCount||m.viewCount||''),subscriber_count:sub,playing,paused,last_playback_at_ms:lastPlayback})})()"
+
+-- Load the temporary HDMI autoplay guard before collecting state.
+set manualPlayGuard to read POSIX file ((POSIX path of (path to home folder)) & "NowPlaying/scripts/youtube_manual_play_guard.js") as «class utf8»
+set guardUntil to "0"
+try
+ set guardUntil to do shell script "/bin/cat " & quoted form of ((POSIX path of (path to home folder)) & "NowPlaying/cache/youtube-hdmi-guard-until") & " 2>/dev/null | /usr/bin/grep -Ex '[0-9]{13}'"
+end try
+set manualPlayGuard to "window.__nagmenuHDMIUntil=" & guardUntil & ";" & linefeed & manualPlayGuard
+set youtubeMetadataScript to manualPlayGuard & ";" & linefeed & youtubeMetadataScript
 
 set entries to {}
 
@@ -76,7 +85,7 @@ if application "Safari" is running then
 				try
 					set t to tab ti of w
 					set mediaMetadata to "{}"
-					if my is_youtube_video(URL of t) then
+					if my is_youtube_page(URL of t) then
 						try
 							set mediaMetadata to do JavaScript youtubeMetadataScript in t
 						end try
@@ -99,7 +108,7 @@ if application "Google Chrome" is running then
 				try
 					set t to tab ti of w
 					set mediaMetadata to "{}"
-					if my is_youtube_video(URL of t) then
+					if my is_youtube_page(URL of t) then
 						try
 							set mediaMetadata to execute t javascript youtubeMetadataScript
 						end try

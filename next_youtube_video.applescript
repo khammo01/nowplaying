@@ -213,7 +213,7 @@ on advance_queue(candidates, sourcePosition)
    set current tab of window id targetWindow to tab targetTab of window id targetWindow
    set index of window id targetWindow to 1
    activate
-   do JavaScript "(() => {const v=document.querySelector('video');if(v&&!(!v.paused&&!v.ended)){if(document.activeElement)document.activeElement.blur();v.setAttribute('tabindex','-1');v.focus();if(v.ended)v.currentTime=0;v.play().catch(()=>{});}})()" in tab targetTab of window id targetWindow
+   do JavaScript (my manual_play_guard() & ";" & "(() => {const v=document.querySelector('video');if(v&&!(!v.paused&&!v.ended)){if(document.activeElement)document.activeElement.blur();v.setAttribute('tabindex','-1');v.focus();if(v.ended)v.currentTime=0;if(typeof window!=='undefined')window.__nagmenuManualPlay?.allow(v);v.play().catch(()=>{});}})()") in tab targetTab of window id targetWindow
   end if
   set current tab of window id targetWindow to tab targetTab of window id targetWindow
   set index of window id targetWindow to 1
@@ -287,3 +287,7 @@ on next_destination(candidates, sourcePosition)
  if targetWindow = sourceWindow and targetTab > sourceTab then set targetTab to targetTab - 1
  return {targetWindow, targetTab, targetURL}
 end next_destination
+
+on manual_play_guard()
+ return read POSIX file ((POSIX path of (path to home folder)) & "NowPlaying/scripts/youtube_manual_play_guard.js") as «class utf8»
+end manual_play_guard

@@ -1,0 +1,1 @@
+Merged Work and Mini source, preserving Work fullscreen/exact-video/meeting/HiDock/volume behavior and Mini locking/private artwork/VLC episode parsing/Shorts selection. Dock files are Mini originals pending platform adaptation. Local config excluded.
