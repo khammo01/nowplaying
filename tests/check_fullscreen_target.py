@@ -52,3 +52,42 @@ with tempfile.TemporaryDirectory() as directory:
  subprocess.run(['zsh',str(script),'system_playpause'],check=True,capture_output=True,text=True)
  assert 'BTTPredefinedActionType' in log.read_text() and '23' in log.read_text()
  print('PASS explicit controller fallback without optional CLI')
+
+# The controller can still follow the live collector if a full scan times out.
+# Use the actual cache-selection handler, replacing only its fixture paths.
+import os
+import time
+
+with tempfile.TemporaryDirectory() as directory:
+ p=Path(directory)
+ inventory=p/'inventory.json'
+ collector=p/'collector.txt'
+ browser='Safari'
+ fresh_url='https://www.youtube.com/watch?v=live'
+ prior_url='https://www.youtube.com/watch?v=closed'
+ row={'browser':browser,'window_index':1,'tab_index':3,'url':prior_url}
+ s=replace_handler(source,'inventory_path',f'on inventory_path()\n return "{inventory}"\nend inventory_path')
+ s=replace_handler(s,'collector_target_path',f'on collector_target_path()\n return "{collector}"\nend collector_target_path')
+ s=re.sub(r'^on run argv$.*?^end run$', 'on run argv\n set picked to my read_cached_target()\n if (count of picked) ≥ 4 then return item 4 of picked\n return "none"\nend run',s,flags=re.M|re.S,count=1)
+ script=p/'cache.applescript'
+ script.write_text(s)
+ for name, age, active, collector_age, expected in [
+  ('stale scan uses live collector', 3600, row, 1, fresh_url),
+  ('stale scan and stale collector do not resurrect closed video', 3600, row, 90, 'none'),
+  ('fresh scan keeps selected identity', 4, row, 1, prior_url),
+  ('fresh empty scan does not resurrect old selection', 4, None, 30, 'none'),
+  ('startup without scan uses fresh collector', None, None, 1, fresh_url),
+  ('stale scan without collector leaves native fallback available', 3600, row, None, 'none'),
+ ]:
+  now=time.time()
+  inventory.unlink(missing_ok=True)
+  collector.unlink(missing_ok=True)
+  if age is not None:
+   inventory.write_text(json.dumps({'updated_at':now-age,'active':active,'tabs':[]}))
+  if collector_age is not None:
+   collector.write_text(f'{browser}|1|3|{fresh_url}')
+   os.utime(collector,(now-collector_age,now-collector_age))
+  result=subprocess.run(['/usr/bin/osascript',str(script)],capture_output=True,text=True)
+  assert result.returncode==0,(name,result.stderr)
+  assert result.stdout.strip()==expected,(name,result.stdout,result.stderr)
+  print('PASS',name)

@@ -223,14 +223,14 @@ meeting_state="unknown"; last_meeting_check_epoch=0
 music_poll_ms=0; browser_poll_ms=0; vlc_poll_ms=0; ha_network_ms=0; loop_work_ms=0; sleep_ms=0; profile_music_ms=0
 profile_browser_ms=0; profile_vlc_ms=0; profile_ha_network_ms=0; profile_sleep_ms=0
 
-# Runtime source age, not the Git commit date or process start.
-nowplaying_updated_epoch=$(/usr/bin/stat -f %m     "$NOWPLAYING_ROOT/NowPlaying.sh"     "$NOWPLAYING_ROOT/scripts/nagbot_computer_agent.sh"     "$NOWPLAYING_ROOT/scripts/nca_plugins/session_state.sh" 2>/dev/null |
-    awk '$1>latest { latest=$1 } END { print latest+0 }')
+# The content stamp survives restarts and ignores unchanged file touches.
+nowplaying_changed_epoch=$(python3 "$NOWPLAYING_ROOT/scripts/nowplaying_version_stamp.py" \
+    "$NOWPLAYING_ROOT" "$CACHE_ROOT/nowplaying-version.json" 2>/dev/null || true)
 nowplaying_update_status="Update not checked"
 
 nowplaying_updated_relative() {
-    local updated="${nowplaying_updated_epoch:-0}" now delta value unit
-    [[ "$updated" =~ ^[0-9]+$ ]] || updated=0
+    local updated="${nowplaying_changed_epoch:-}" now delta value unit
+    [[ "$updated" =~ ^[0-9]+$ ]] || { printf unknown; return; }
     now=$(epoch_now)
     delta=$(( now - updated ))
     (( delta < 0 )) && delta=0
@@ -311,6 +311,8 @@ is_youtube_playback_url() {
     [[ "${url:-}" =~ ^https?://([[:alnum:]-]+\.)*(youtube\.com|youtu\.be)([/?:#]|$) ]]
 }
 ensure_nagbot_computer_agent() {
+    # Aqua launchd owns the helper when installed.
+    [[ -f "$HOME/Library/LaunchAgents/com.nagbot.computer-activity.plist" ]] && return
     local pid_file="$CACHE_ROOT/nagbot-computer-agent.lock/pid" pid=""
     [[ -r "$pid_file" ]] && pid=$(<"$pid_file")
     if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
@@ -1537,7 +1539,7 @@ emit_home_assistant() {
         if [[ "$media_source" == "youtube" ]]; then
             reported_fullscreen=$(jq -r '(.fullscreenish // false) == true' <<< "${browser_json:-null}" 2>/dev/null || printf false)
         elif [[ "$media_source" == "vlc" ]] && pgrep -x VLC >/dev/null 2>&1; then
-            reported_fullscreen=$(osascript -e 'if application "VLC" is running then tell application "VLC" to return «property pFsC»' 2>/dev/null || printf false)
+            reported_fullscreen=$(bounded_osascript 4 -e 'if application "VLC" is running then tell application "VLC" to return «property pFsC»' 2>/dev/null || printf false)
         fi
     fi
     [[ "$reported_fullscreen" == "true" ]] || reported_fullscreen=false

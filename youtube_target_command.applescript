@@ -26,23 +26,28 @@ on inventory_path()
 	return (POSIX path of (path to home folder)) & "NowPlaying/cache/browser-inventory.json"
 end inventory_path
 
+on collector_target_path()
+	return "/tmp/nagmenu_nowplaying_tab_cache"
+end collector_target_path
+
 on read_cached_target()
+	set inventoryFile to my inventory_path()
+	-- The full scan normally updates every 8–30 s, but it can time out
+	-- with many tabs. Never let an old scan override a live collector target.
 	try
-		set cacheText to do shell script "/usr/bin/jq -r '(([.tabs[]? | select(.is_youtube_video == true and .media_metadata.playing == true)] | sort_by(.media_metadata.last_playback_at_ms // 0) | last) // ([.tabs[]? | select(.is_youtube_video == true and .media_metadata.paused == true)] | sort_by(.media_metadata.last_playback_at_ms // 0) | last) // .active // (if ((now-(.recent_active.last_confirmed_at//0)) <= 900) then .recent_active else null end)) as $t | if ($t.browser // \"\") != \"\" then [$t.browser,$t.window_index,$t.tab_index,$t.url] | join(\"|\") else empty end' " & quoted form of my inventory_path()
-		set cacheParts to my split_pipe(cacheText)
-		if (count of cacheParts) ≥ 4 then return {item 1 of cacheParts, (item 2 of cacheParts as integer), (item 3 of cacheParts as integer), item 4 of cacheParts}
-	on error
-	end try
-	-- An existing inventory is authoritative even when it has no current
-	-- target. A leftover legacy file must not resurrect an unrelated video.
-	try
-		do shell script "test -f " & quoted form of my inventory_path()
+		do shell script "/usr/bin/jq -e '((now-(.updated_at // 0)) | . >= 0 and . <= 60)' " & quoted form of inventoryFile & " >/dev/null"
+		try
+			set cacheText to do shell script "/usr/bin/jq -r '(([.tabs[]? | select(.is_youtube_video == true and .media_metadata.playing == true)] | sort_by(.media_metadata.last_playback_at_ms // 0) | last) // ([.tabs[]? | select(.is_youtube_video == true and .media_metadata.paused == true)] | sort_by(.media_metadata.last_playback_at_ms // 0) | last) // .active // (if ((now-(.recent_active.last_confirmed_at//0)) <= 900) then .recent_active else null end)) as $t | if ($t.browser // \"\") != \"\" then [$t.browser,$t.window_index,$t.tab_index,$t.url] | join(\"|\") else empty end' " & quoted form of inventoryFile
+			set cacheParts to my split_pipe(cacheText)
+			if (count of cacheParts) ≥ 4 then return {item 1 of cacheParts, (item 2 of cacheParts as integer), (item 3 of cacheParts as integer), item 4 of cacheParts}
+		end try
+		-- A fresh inventory saying there is no target outranks the older file.
 		return {}
 	on error
 	end try
-	-- Legacy cache remains a startup fallback while the observer warms up.
 	try
-		set cacheText to do shell script "cat /tmp/nagmenu_nowplaying_tab_cache"
+		set collectorFile to quoted form of my collector_target_path()
+		set cacheText to do shell script "age=$(( $(/bin/date +%s) - $(/usr/bin/stat -f %m " & collectorFile & " 2>/dev/null || echo 0) )); [ \"$age\" -ge 0 ] && [ \"$age\" -le 60 ] && /bin/cat " & collectorFile
 		set cacheParts to my split_pipe(cacheText)
 		if (count of cacheParts) < 4 then return {}
 		return {item 1 of cacheParts, (item 2 of cacheParts as integer), (item 3 of cacheParts as integer), item 4 of cacheParts}

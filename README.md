@@ -231,3 +231,11 @@ the display as a test. Regression: `python3 tests/check_session_probe.py`.
 Work Mac YouTube autoplay guard: 20 seconds only after a verified LG topology change. No guard after expiry or missing event, and no automatic resume by the guard. Refresh any tabs still holding the older persistent hook.
 
 Work Mac desk monitor telemetry reads the physical LG by its local BetterDisplay UUID and sends only to input_number.work_mac_monitor_brightness. The 60-second Work BTT action is host-guarded; no connection or read error changes HA or the screen. Mini telemetry remains independent.
+
+### Shared release, local display profiles
+
+Both Macs use the same source revision. The Mini's installed Aqua screen-wake
+bridge selects its named-event display path; other hosts keep the verified
+display-inventory path. Existing BetterTouchTool presets and machine settings
+are not interchangeable. The CLI's update age tracks a source-content change,
+not a restart, a Git fetch, or a touch of an unchanged file.

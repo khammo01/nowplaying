@@ -1326,7 +1326,24 @@ set manualPlayGuard to "window.__nagmenuHDMIUntil=" & guardUntil & ";" & linefee
 		"   : '';" & linefeed & ¬
 		" const publishedParsed=publishedRaw?Date.parse(publishedRaw):NaN;" & linefeed & ¬
 		" const published_date=Number.isFinite(publishedParsed)?new Date(publishedParsed).toISOString():publishedRaw;" & linefeed & ¬
-		" const subscriber_count=pageMetadataMatchesCurrent" & linefeed & ¬
+		" // Use only the official show link in the current watch metadata, never recommendations." & linefeed & ¬
+		" const showMeta=(()=>{" & linefeed & ¬
+		"   if(!isYoutube||location.pathname!=='/watch'||!pageMetadataMatchesCurrent||" & linefeed & ¬
+		"      !/^(?:YouTube Movies(?: (?:&|and) TV)?)$/i.test(channel.trim()))return null;" & linefeed & ¬
+		"   const links=[...document.querySelectorAll('ytd-watch-metadata a[href^=\"/show/\"], ytd-watch-metadata a[href^=\"https://www.youtube.com/show/\"]')];" & linefeed & ¬
+		"   const matches=new Map();" & linefeed & ¬
+		"   for(const a of links){" & linefeed & ¬
+		"     const label=(a.innerText||a.textContent||a.getAttribute('aria-label')||'').replace(/\\s+/g,' ').trim();" & linefeed & ¬
+		"     const m=label.match(/^(.+?)\\s+(?:S\\s*(\\d{1,3})\\s*[·:–-]?\\s*E\\s*(\\d{1,4})|Season\\s+(\\d{1,3})[\\s,·:–-]+Episode\\s+(\\d{1,4}))$/i);" & linefeed & ¬
+		"     if(!m)continue;" & linefeed & ¬
+		"     const name=m[1].trim(), season=Number(m[2]||m[4]), episode=Number(m[3]||m[5]);" & linefeed & ¬
+		"     if(!name||name.length>120||episode<1)continue;" & linefeed & ¬
+		"     const code='S'+season+'E'+episode;" & linefeed & ¬
+		"     matches.set(name+'|'+code,{name,code});" & linefeed & ¬
+		"   }" & linefeed & ¬
+		"   return matches.size===1?[...matches.values()][0]:null;" & linefeed & ¬
+		" })();" & linefeed & ¬
+		" const subscriber_count=pageMetadataMatchesCurrent&&!showMeta" & linefeed & ¬
 		"   ? (text('#owner-sub-count')||text('#subscriber-count')||'')" & linefeed & ¬
 		"   : '';" & linefeed & ¬
 		"" & linefeed & ¬
@@ -1477,7 +1494,10 @@ set manualPlayGuard to "window.__nagmenuHDMIUntil=" & guardUntil & ";" & linefee
 		"   url," & linefeed & ¬
 		"   video_id," & linefeed & ¬
 		"   title," & linefeed & ¬
-		"   channel," & linefeed & ¬
+		"   channel:showMeta?.name||channel," & linefeed & ¬
+		"   album:showMeta?.code||''," & linefeed & ¬
+		"   show_name:showMeta?.name||''," & linefeed & ¬
+		"   episode_code:showMeta?.code||''," & linefeed & ¬
 		"   summary," & linefeed & ¬
 		"   description," & linefeed & ¬
 		"   view_count," & linefeed & ¬

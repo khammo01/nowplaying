@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # NagBot Computer Agent: lightweight local computer-state service for HA.
 set -u
+# For machines opting into the Aqua LaunchAgent, an old NowPlaying process
+# must not race launchd and re-create a helper in its old login session.
+if [[ -f "$HOME/Library/LaunchAgents/com.nagbot.computer-activity.plist" && "${NCA_MANAGED_AQUA:-}" != 1 ]]; then
+  exit 0
+fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CACHE_ROOT="$ROOT/cache"
 CONFIG_FILE="${NOWPLAYING_CONFIG:-$ROOT/config.local.sh}"

@@ -78,6 +78,11 @@ on cached_target()
 end cached_target
 
 on pause_competing_media()
+	try
+		do shell script "test -f " & quoted form of ((POSIX path of (path to home folder)) & "Library/LaunchAgents/com.nagbot.display-wake-pause.plist")
+		return my pause_competing_media_mini()
+	on error
+	end try
 	-- Starting a selected YouTube video is an intentional source switch. The
 	-- inventory observer records tabs that were playing at its last sample, but
 	-- Safari can resume a selected tab after a long idle before that state is
@@ -151,6 +156,51 @@ on pause_competing_media()
 		end try
 	end if
 end pause_competing_media
+
+on pause_competing_media_mini()
+	-- Starting a selected YouTube video is an intentional source switch. Pause
+	-- every currently playing browser media element first, including media on
+	-- non-YouTube sites, so a cached/queued launch cannot create two audio
+	-- streams. Pause YouTube through its player API as well as the HTML media
+	-- element because Safari's native fullscreen presentation can otherwise
+	-- survive a tab switch. Leave fullscreen before activating the destination.
+	-- The chosen target is played again immediately afterward.
+	set pauseJS to "(() => {let count=0;const player=document.getElementById('movie_player');try{if(player&&typeof player.getPlayerState==='function'&&player.getPlayerState()===1&&typeof player.pauseVideo==='function'){player.pauseVideo();count++;}}catch(e){}for(const media of document.querySelectorAll('video,audio')){try{if(!media.paused&&!media.ended){media.pause();count++;}if(media.webkitDisplayingFullscreen&&typeof media.webkitExitFullscreen==='function')media.webkitExitFullscreen();}catch(e){}}try{if(document.fullscreenElement&&document.exitFullscreen)document.exitFullscreen().catch(()=>{});else if(document.webkitFullscreenElement&&document.webkitExitFullscreen)document.webkitExitFullscreen();}catch(e){}return String(count);})()"
+	if application "Safari" is running then
+		tell application "Safari"
+			repeat with candidateWindow in windows
+				repeat with candidateTab in tabs of candidateWindow
+					try
+						set tabURL to URL of candidateTab as text
+						if tabURL does not contain "homeassistant" and tabURL does not contain ":8123" then do JavaScript pauseJS in candidateTab
+					end try
+				end repeat
+			end repeat
+		end tell
+	end if
+	if application "Google Chrome" is running then
+		tell application "Google Chrome"
+			repeat with candidateWindow in windows
+				repeat with candidateTab in tabs of candidateWindow
+					try
+						set tabURL to URL of candidateTab as text
+						if tabURL does not contain "homeassistant" and tabURL does not contain ":8123" then execute candidateTab javascript pauseJS
+					end try
+				end repeat
+			end repeat
+		end tell
+	end if
+	try
+		tell application "Music" to if player state is playing then pause
+	end try
+	if application "VLC" is running then
+		-- Resolve VLC's dictionary only after this check. A static tell block
+		-- can launch VLC while this whole file is being compiled for any action.
+		try
+			run script "tell application \"VLC\"\nif playing then pause\nend tell"
+		end try
+	end if
+end pause_competing_media_mini
 
 on await_target_playback(browserName, targetTab)
 	-- A resolved AppleEvent only means the JavaScript ran. Require the actual

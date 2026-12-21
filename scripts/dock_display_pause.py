@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """BTT display-event pause, scoped to the verified LG monitor UUID."""
-import concurrent.futures,fcntl,json,shutil,subprocess,sys,time
+import concurrent.futures,fcntl,json,os,shutil,subprocess,sys,time
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 CACHE=ROOT/'cache'
@@ -85,5 +85,10 @@ def main():
   try:save(presence())
   except Exception:pass
 if __name__=='__main__':
+ # The Mini's installed Aqua screen-wake bridge selects its named-event path.
+ # This is a local capability, not a machine name or a synced preference.
+ wake_agent=Path.home()/'Library/LaunchAgents/com.nagbot.display-wake-pause.plist'
+ if wake_agent.is_file() or (len(sys.argv)>1 and sys.argv[1] in ('display-wake','notify-wake','lg-connect')):
+  os.execv(sys.executable,[sys.executable,str(ROOT/'scripts/dock_display_pause_mini.py'),*sys.argv[1:]])
  try:main()
  except Exception as e:print(f'{time.time():.3f} display guard skipped: {type(e).__name__}: {e}',flush=True)
