@@ -37,5 +37,5 @@ python3 -m py_compile "$ROOT/scripts/install_btt_fast_paths.py" "$ROOT/scripts/i
 bash -n "$ROOT/scripts/install_session_display_sampler.sh"
 python3 "$ROOT/tests/check_session_probe.py"
 python3 "$ROOT/tests/check_dock_display_pause_mini.py"
-node "$ROOT/tests/check_youtube_episode_metadata.js"
+python3 "$ROOT/tests/check_youtube_episode_metadata.py"
 echo "All checks passed (no Home Assistant requests sent)."
