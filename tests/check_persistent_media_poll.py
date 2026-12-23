@@ -39,7 +39,7 @@ functions = source[source.index("media_probe_due() {"):source.index("cecho()")]
 with tempfile.TemporaryDirectory() as cache:
     prefix = '''
 set -eu
-MEDIA_ACTIVE_PROBE_INTERVAL=8
+MEDIA_ACTIVE_PROBE_INTERVAL=2
 MEDIA_ALTERNATE_PROBE_INTERVAL=24
 MEDIA_IDLE_PROBE_INTERVAL=15
 force_media_discovery=false
@@ -49,8 +49,8 @@ SECONDS=100
 CACHE_ROOT="$1"
 '''
     tests = '''
-! media_probe_due youtube 96
-media_probe_due youtube 92
+! media_probe_due youtube 99
+media_probe_due youtube 98
 ! media_probe_due vlc 80
 media_probe_due vlc 76
 force_media_discovery=true
@@ -69,3 +69,25 @@ project_media_sample '{"playing":true,"position":10,"duration":30}' 70 vlc
     data = [json.loads(l) for l in result.splitlines()]
     assert [data[0]["currentTime"],data[1]["currentTime"],data[2]["currentTime"],data[3]["position"],data[4]["position"]] == [16,30,10,14,10], data
 print("Persistent OSA reuse, timeout recovery and source-aware progress checks passed.")
+
+# Browser inventory uses Apple's system Python while the collector may run
+# Homebrew Python. Their monotonic epochs differ on some macOS releases.
+with tempfile.TemporaryDirectory(prefix="np-clock-test.", dir="/tmp") as socket_dir:
+    socket_path = str(Path(socket_dir) / "socket")
+    server = subprocess.Popen([sys.executable, str(ROOT / "scripts/media_script_broker.py"),
+                               "serve", socket_path], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 3
+        while not Path(socket_path).exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert Path(socket_path).exists(), "local broker failed to start"
+        for interpreter in (sys.executable, "/usr/bin/python3"):
+            result = subprocess.run([interpreter, str(ROOT / "scripts/media_script_broker.py"),
+                                     "call", socket_path, "3", "-e", 'return "cross-runtime"'],
+                                    capture_output=True, text=True, timeout=5)
+            assert result.returncode == 0 and result.stdout.strip() == "cross-runtime", result
+    finally:
+        server.terminate()
+        server.wait(timeout=5)
+print("Cross-interpreter broker deadline regression passed.")

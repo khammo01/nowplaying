@@ -55,8 +55,9 @@ The socket lives in a private temporary directory and is removed with the
 collector; no network listener is opened. Edit and commit the readable
 sources, not compiled `.scpt` files. No compiler installation is needed.
 
-The collector still draws and publishes at its usual adaptive cadence.
-Playing source probes are spaced to eight seconds, alternate players to
+The collector draws and publishes approximately every three seconds during active playback.
+The active player is freshly sampled on each active cycle (two-second minimum), so seeks
+ought to reach HA within five seconds on responsive applications. Alternate players are paced to
 24 seconds, and idle discovery to 15 seconds. BTT play/pause and identity
 changes, user refresh and computer reactivation bypass the delay. Cached
 playback position is projected from its last real sample, bounded by duration

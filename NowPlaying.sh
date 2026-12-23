@@ -197,14 +197,15 @@ wait_for_command_or_timeout() {
 # Timing & Thresholds
 # ============================================================
 
-PAUSED_WINDOW_SEC=8; ACTIVE_CHECK_INTERVAL=4; PAUSED_CHECK_INTERVAL=4; IDLE_RECENT_CHECK_INTERVAL=6
+PAUSED_WINDOW_SEC=8; ACTIVE_CHECK_INTERVAL=3; PAUSED_CHECK_INTERVAL=4; IDLE_RECENT_CHECK_INTERVAL=6
 IDLE_WARM_CHECK_INTERVAL=10; IDLE_LONG_CHECK_INTERVAL=15; IDLE_WARM_AFTER_SEC=60; IDLE_LONG_AFTER_SEC=300
 CACHE_CLEANUP_INTERVAL=3600; next_check_interval="$ACTIVE_CHECK_INTERVAL"; last_polled_time="--:--:--.---"
 last_cache_cleanup=0; last_browser_inventory=0
 BROWSER_INVENTORY_ACTIVE_INTERVAL=12; BROWSER_INVENTORY_IDLE_INTERVAL=30
-# UI/HA still updates every four seconds during playback. The confirmed source
-# is read every eight seconds; alternate sources are reconciled less often.
-MEDIA_ACTIVE_PROBE_INTERVAL=8; MEDIA_ALTERNATE_PROBE_INTERVAL=24; MEDIA_IDLE_PROBE_INTERVAL=15
+# UI/HA updates approximately every three seconds during playback. The confirmed
+# player is sampled on each active cycle (two-second minimum); alternate sources
+# are reconciled less often. Leave headroom for a sub-five-second seek update.
+MEDIA_ACTIVE_PROBE_INTERVAL=2; MEDIA_ALTERNATE_PROBE_INTERVAL=24; MEDIA_IDLE_PROBE_INTERVAL=15
 last_music_probe=-1000; last_browser_probe=-1000; last_vlc_probe=-1000
 music_sample=''; browser_sample=''; vlc_sample=''
 music_sample_at=-1000; browser_sample_at=-1000; vlc_sample_at=-1000

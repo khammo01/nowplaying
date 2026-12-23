@@ -131,7 +131,13 @@ def serve(path):
                                     "calls":worker.calls,"starts":worker.starts,"script_errors":worker.errors,
                                     "timeouts":worker.timeouts,"transport_failures":worker.transport_failures})}
                     else:
-                        deadline = min(float(req["deadline"]), time.monotonic()+20)
+                        # Python 3.9 on macOS uses a per-process monotonic origin;
+                        # newer Python uses a system-wide origin. Do not send an
+                        # absolute monotonic timestamp between interpreters.
+                        # Convert the shared wall deadline to this process's
+                        # monotonic clock, accounting for time in the queue.
+                        remaining = max(0.0, min(20.0, float(req["deadline_epoch"]) - time.time()))
+                        deadline = time.monotonic() + remaining
                         reply = worker.call(req["source"], deadline)
                     conn.sendall(json.dumps(reply).encode())
                 except (OSError, ValueError, TypeError, KeyError):
@@ -157,7 +163,7 @@ def client(path, seconds, args):
                 source = Path(args[0]).read_text(encoding="utf-8")
             else:
                 return 75
-            req = {"source":source,"deadline":time.monotonic()+seconds}
+            req = {"source":source,"deadline_epoch":time.time()+seconds}
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(seconds+0.5)
             conn.connect(path)
