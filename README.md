@@ -43,7 +43,30 @@ Each payload also includes up to six queued YouTube tabs with titles, channel na
 
 The single-instance lock is `cache/nowplaying.lock/lock.json`. It records the owning PID, UTC start time, script path, and hostname; older `cache/nowplaying.lock/pid` locks are read during migration and replaced on the next clean start.
 
-The runner executes readable `.applescript` source directly. Edit and commit those files, not compiled `.scpt` files. No build is needed to run. Old compiled files on an existing Mac are ignored compatibility artifacts for an already-running older loop.
+The runner executes readable `.applescript` source through a single reusable
+AppleScript host (`scripts/media_script_worker.js`, launched with the system
+osascript binary) and a collector-owned local socket broker. Dynamic scripts
+are compiled on first use and reused; the broker serializes requests, kills
+and reaps a wedged host at its deadline, and pauses before recreating it.
+A transport/startup failure retains the previous bounded one-shot route;
+`NOWPLAYING_PERSISTENT_OSA=false` in local configuration disables the worker
+for troubleshooting. No extra GUI clients are needed on the normal path.
+The socket lives in a private temporary directory and is removed with the
+collector; no network listener is opened. Edit and commit the readable
+sources, not compiled `.scpt` files. No compiler installation is needed.
+
+The collector still draws and publishes at its usual adaptive cadence.
+Playing source probes are spaced to eight seconds, alternate players to
+24 seconds, and idle discovery to 15 seconds. BTT play/pause and identity
+changes, user refresh and computer reactivation bypass the delay. Cached
+playback position is projected from its last real sample, bounded by duration
+and freshness; paused samples do not advance. Browser media is still verified
+by the browser scanner, not inferred from a MediaRemote hint. Browser
+inventory shares the persistent host and checks a pending browser resume
+target more frequently; an unavailable scan is not read as a closed tab.
+The activity service emits on real state transitions and its 30-second
+heartbeat, not every change in integer idle age. HTTP failures are retried
+with capped exponential backoff.
 
 Browser commands use `cache/browser-inventory.json`, a lightweight inventory
 that `NowPlaying.sh` refreshes in the background. It stores media-tab URLs,

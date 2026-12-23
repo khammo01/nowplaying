@@ -121,11 +121,38 @@ request_immediate_poll() {
 trap request_immediate_poll SIGUSR1
 RUN_TMP=$(mktemp -d "${TMPDIR:-/tmp}/nowplaying.$$.XXXXXX") || exit 1
 export NOWPLAYING_MUSIC_ARTWORK="$RUN_TMP/music_artwork.jpg"
+media_broker_pid=""; media_broker_dir=""
+unset NOWPLAYING_MEDIA_SCRIPT_SOCKET
+start_media_script_broker() {
+    [[ "${NOWPLAYING_PERSISTENT_OSA:-true}" == true &&
+       -f "$NOWPLAYING_ROOT/scripts/media_script_broker.py" ]] || return 0
+    media_broker_dir=$(mktemp -d /tmp/nagbot-media.XXXXXX) || return 0
+    export NOWPLAYING_MEDIA_SCRIPT_SOCKET="$media_broker_dir/socket"
+    python3 "$NOWPLAYING_ROOT/scripts/media_script_broker.py" serve "$NOWPLAYING_MEDIA_SCRIPT_SOCKET" \
+        9>&- > /dev/null 2>&1 &
+    media_broker_pid=$!
+    # The broker opens its socket immediately; wait no more than one second.
+    local i
+    for i in {1..10}; do
+        [[ -S "$NOWPLAYING_MEDIA_SCRIPT_SOCKET" ]] && return 0
+        /bin/sleep 0.1
+    done
+    unset NOWPLAYING_MEDIA_SCRIPT_SOCKET
+}
 cleanup_instance() {
     if [[ -n "$browser_pid" ]]; then
         kill "$browser_pid" 2>/dev/null || true
         wait "$browser_pid" 2>/dev/null || true
     fi
+    if [[ -n "$inventory_pid" ]]; then
+        kill "$inventory_pid" 2>/dev/null || true
+        wait "$inventory_pid" 2>/dev/null || true
+    fi
+    if [[ -n "$media_broker_pid" ]]; then
+        kill "$media_broker_pid" 2>/dev/null || true
+        wait "$media_broker_pid" 2>/dev/null || true
+    fi
+    [[ -z "$media_broker_dir" ]] || rm -rf "$media_broker_dir"
     cleanup_lock
     rm -rf "$RUN_TMP"
 }
@@ -175,6 +202,13 @@ IDLE_WARM_CHECK_INTERVAL=10; IDLE_LONG_CHECK_INTERVAL=15; IDLE_WARM_AFTER_SEC=60
 CACHE_CLEANUP_INTERVAL=3600; next_check_interval="$ACTIVE_CHECK_INTERVAL"; last_polled_time="--:--:--.---"
 last_cache_cleanup=0; last_browser_inventory=0
 BROWSER_INVENTORY_ACTIVE_INTERVAL=12; BROWSER_INVENTORY_IDLE_INTERVAL=30
+# UI/HA still updates every four seconds during playback. The confirmed source
+# is read every eight seconds; alternate sources are reconciled less often.
+MEDIA_ACTIVE_PROBE_INTERVAL=8; MEDIA_ALTERNATE_PROBE_INTERVAL=24; MEDIA_IDLE_PROBE_INTERVAL=15
+last_music_probe=-1000; last_browser_probe=-1000; last_vlc_probe=-1000
+music_sample=''; browser_sample=''; vlc_sample=''
+music_sample_at=-1000; browser_sample_at=-1000; vlc_sample_at=-1000
+last_media_hint=""; force_media_discovery=true
 last_gui_poll_started=-2
 last_media_remote_sample=-30
 media_remote_json='{}'
@@ -274,7 +308,46 @@ epoch_now() { date +%s; }
 # process that can die while leaving an osascript behind.
 bounded_osascript() {
     local timeout="$1"; shift
+    if [[ -n "${NOWPLAYING_MEDIA_SCRIPT_SOCKET:-}" ]]; then
+        exec python3 "$NOWPLAYING_ROOT/scripts/media_script_broker.py" call-fallback \
+            "$NOWPLAYING_MEDIA_SCRIPT_SOCKET" "$timeout" "$@"
+    fi
     exec perl -e 'my $seconds = shift; alarm($seconds); exec {$ARGV[0]} @ARGV or die $!;' "$timeout" osascript "$@"
+}
+# Playback hints request discovery but never establish browser playback.
+media_probe_due() {
+    local source="$1" previous_probe="$2" interval="$MEDIA_IDLE_PROBE_INTERVAL"
+    [[ "$force_media_discovery" == true ]] && return 0
+    case "$previous_media_status" in
+        Music|YouTube|Playing)
+            interval="$MEDIA_ALTERNATE_PROBE_INTERVAL"
+            [[ "$previous_media_source" == "$source" ]] && interval="$MEDIA_ACTIVE_PROBE_INTERVAL"
+            ;;
+    esac
+    (( SECONDS - previous_probe >= interval ))
+}
+# Project from the last real reading, never from another projection. Do not
+# advance paused/unknown/expired samples or past the known duration.
+project_media_sample() {
+    local json="$1" sampled_at="$2" source="$3" rate=""
+    local age=$(( SECONDS - sampled_at ))
+    [[ -n "$json" ]] || return 0
+    (( age > 0 && age <= MEDIA_ACTIVE_PROBE_INTERVAL + 4 )) || { printf '%s' "$json"; return; }
+    if [[ "$source" == vlc && -s "$CACHE_ROOT/vlc-playback-speed" ]]; then
+        rate=$(<"$CACHE_ROOT/vlc-playback-speed")
+    fi
+    jq -c --argjson age "$age" --arg rate "$rate" '
+      if ((.playing|tostring) == "true") then
+        ((.video_duration // .duration_sec // .duration // 0)|tonumber? // 0) as $duration
+        | ((.currentTime // .current_time // .position // 0)|tonumber? // 0) as $position
+        | (($rate|tonumber?) // ((.playbackRate // .playback_speed // 1)|tonumber? // 1)) as $speed
+        | if $duration > 0 and $speed > 0 and $position >= 0 then
+            ([$duration, $position + ($age * $speed)]|min|floor) as $next
+            | if has("currentTime") then .currentTime=$next
+              elif has("current_time") then .current_time=$next
+              else .position=$next end
+          else . end
+      else . end' <<< "$json" 2>/dev/null || printf '%s' "$json"
 }
 cecho()     { printf '%b\n' "$1"; }
 read_meeting_state() {
@@ -927,24 +1000,8 @@ parse_video_json() {
 }
 
 read_media_remote_defaults() {
-    # BTT can block an AppleEvent indefinitely while its helper is refreshing.
-    # Bound this optional fast path so one missed sample never freezes the full
-    # Music/browser/VLC polling loop.
-    python3 - <<'PY'
-import subprocess
-
-try:
-    result = subprocess.run(
-        ["osascript", "-e", 'tell application "BetterTouchTool" to get_string_variable "BTTNowPlayingInfoSequoia"'],
-        capture_output=True,
-        text=True,
-        timeout=1.5,
-        check=False,
-    )
-    print(result.stdout.strip() or "{}")
-except subprocess.TimeoutExpired:
-    print("{}")
-PY
+    # The same persistent client supplies the fallback MediaRemote read-through.
+    (bounded_osascript 2 -e 'tell application "BetterTouchTool" to get_string_variable "BTTNowPlayingInfoSequoia"') 2>/dev/null || printf '{}'
 }
 parse_media_remote_json() {
     local json="$1" row parsed_playing
@@ -1841,6 +1898,7 @@ if [[ -x "$sampler_installer" ]] &&
    [[ ! -x "$sampler" || "$sampler_source" -nt "$sampler" ]]; then
     "$sampler_installer" --reload-agent 9>&- || true
 fi
+start_media_script_broker
 load_persistent_state
 read_meeting_state
 draw_startup_screen
@@ -1856,6 +1914,8 @@ while true; do
     loop_start_ms=$(timestamp_ms)
     loop_now_epoch=$(epoch_now)
     quicklook_media_kind=""
+    previous_media_source="$media_source"; previous_media_status="$media_status"
+    force_media_discovery="$force_emit_this_poll"
     read_meeting_state
     read_local_activity
     if [[ "$local_computer_active" != "true" ]]; then
@@ -1882,6 +1942,11 @@ while true; do
         wait_for_command_or_timeout "$LOCAL_INACTIVE_CHECK_INTERVAL"
         continue
     fi
+    if [[ "$local_activity_changed" == true ]]; then
+        force_media_discovery=true
+        music_sample=''; browser_sample=''; vlc_sample=''
+        last_music_probe=-1000; last_browser_probe=-1000; last_vlc_probe=-1000
+    fi
     # Even a burst of media commands cannot spin up unbounded GUI clients.
     while (( SECONDS - last_gui_poll_started < 2 )); do /bin/sleep 1; done
     last_gui_poll_started=$SECONDS
@@ -1897,13 +1962,28 @@ while true; do
         last_media_remote_sample=$SECONDS
     fi
     parse_media_remote_json "$media_remote_json"
+    media_hint=$(jq -c '[.isPlaying,.title,.artist,.appName,.bundleIdentifier,.parentBundleIdentifier]' <<< "$media_remote_json" 2>/dev/null || true)
+    if [[ -n "$media_hint" && "$media_hint" != "$last_media_hint" ]]; then
+        force_media_discovery=true
+        last_media_hint="$media_hint"
+    fi
     # ========================================================
     # SENSOR READ — Music.app
     # ========================================================
     debugecho "DEBUG Checking Music..."
     timing_start_ms=$(timestamp_ms)
-    music_json=$(read_music_sensor)
+    if media_probe_due music "$last_music_probe"; then
+        last_music_probe=$SECONDS
+        music_json=$(read_music_sensor)
+        if jq -e 'type=="object" and has("playing")' >/dev/null 2>&1 <<< "$music_json"; then
+            music_sample="$music_json"; music_sample_at=$SECONDS
+        fi
+    fi
+    music_json=$(project_media_sample "$music_sample" "$music_sample_at" music)
     parse_music_json "$music_json"
+    if [[ "$previous_media_source" == music && "$previous_media_status" == Music && "$music_playing" != true ]]; then
+        force_media_discovery=true
+    fi
     timing_end_ms=$(timestamp_ms)
     music_poll_ms=$(( timing_end_ms - timing_start_ms ))
     debugecho "DEBUG Done checking Music."
@@ -1923,22 +2003,32 @@ while true; do
         # controller response on unrelated browser/PWA inspection.
         youtube_playing="false"
     else
-        browser_output="$CACHE_ROOT/browser-probe.$$.json"
-        : > "$browser_output"
-        bounded_osascript 10 "$NOWPLAYING_ROOT/safari_youtube_nowplaying.applescript" \
-            > "$browser_output" 2>/dev/null 9>&- &
-        browser_pid=$!
-        # A USR1 can interrupt Bash wait without ending the child.
-        while kill -0 "$browser_pid" 2>/dev/null; do
+        if media_probe_due youtube "$last_browser_probe"; then
+            last_browser_probe=$SECONDS
+            browser_output="$CACHE_ROOT/browser-probe.$$.json"
+            : > "$browser_output"
+            bounded_osascript 10 "$NOWPLAYING_ROOT/safari_youtube_nowplaying.applescript" \
+                > "$browser_output" 2>/dev/null 9>&- &
+            browser_pid=$!
+            # A USR1 can interrupt Bash wait without ending the child.
+            while kill -0 "$browser_pid" 2>/dev/null; do
+                wait "$browser_pid" 2>/dev/null || true
+            done
             wait "$browser_pid" 2>/dev/null || true
-        done
-        wait "$browser_pid" 2>/dev/null || true
-        browser_pid=""
-        browser_json=$(cat "$browser_output" 2>/dev/null)
-        rm -f "$browser_output"
-        # A timed-out probe is not evidence the browser video stopped.
-        if [[ -n "$browser_json" ]]; then
-            parse_video_json "$browser_json" "youtube"
+            browser_pid=""
+            browser_json=$(cat "$browser_output" 2>/dev/null)
+            rm -f "$browser_output"
+            # A timed-out probe is not evidence the browser video stopped.
+            if jq -e 'type=="object" and has("playing")' >/dev/null 2>&1 <<< "$browser_json"; then
+                browser_sample="$browser_json"; browser_sample_at=$SECONDS
+            fi
+        fi
+        # A cached negative or positive result belongs to the browser, not VLC.
+        if [[ "$previous_media_source" != youtube ]]; then youtube_playing=false; fi
+        browser_json=$(project_media_sample "$browser_sample" "$browser_sample_at" youtube)
+        [[ -z "$browser_json" ]] || parse_video_json "$browser_json" youtube
+        if [[ "$previous_media_source" == youtube && "$previous_media_status" == YouTube && "$youtube_playing" != true ]]; then
+            force_media_discovery=true
         fi
     fi
     timing_end_ms=$(timestamp_ms)
@@ -1952,11 +2042,14 @@ while true; do
         if pgrep -x "VLC" >/dev/null 2>&1; then
             debugecho "DEBUG VLC running. Checking VLC..."
             timing_start_ms=$(timestamp_ms)
-            vlc_json=$(
-                OMDB_API_KEY="${OMDB_API_KEY:-}" \
-                    bounded_osascript 12 "$NOWPLAYING_ROOT/VLC_nowplaying.applescript" 2>/dev/null
-            )
-            vlc_json=$(enrich_vlc_episode_json "$vlc_json")
+            if media_probe_due vlc "$last_vlc_probe"; then
+                last_vlc_probe=$SECONDS
+                vlc_json=$(bounded_osascript 12 "$NOWPLAYING_ROOT/VLC_nowplaying.applescript" 2>/dev/null)
+                if jq -e 'type=="object" and has("playing")' >/dev/null 2>&1 <<< "$vlc_json"; then
+                    vlc_sample=$(enrich_vlc_episode_json "$vlc_json"); vlc_sample_at=$SECONDS
+                fi
+            fi
+            vlc_json=$(project_media_sample "$vlc_sample" "$vlc_sample_at" vlc)
             # The parser replaces every field only when VLC wins selection.
             # Clearing here erased the known item on every paused VLC sample.
             [[ -z "$vlc_json" ]] || parse_video_json "$vlc_json" "vlc"
@@ -1967,6 +2060,7 @@ while true; do
             timing_end_ms=$(timestamp_ms)
             vlc_poll_ms=$(( timing_end_ms - timing_start_ms ))
         else
+            vlc_sample=''; vlc_json=''; last_vlc_probe=-1000
             debugecho "DEBUG VLC not running. Skipping VLC AppleScript."
         fi
     fi
@@ -2038,7 +2132,11 @@ while true; do
         wait "$inventory_pid" 2>/dev/null || true
         inventory_pid=""
     fi
-    if [[ "$media_status" == "Idle" ]]; then
+    if [[ "$media_status" != Music && "$media_status" != YouTube && "$media_source" == youtube &&
+          -n "$resume_source_url" && "$idle_duration" -lt 900 ]]; then
+        # A retained browser resume card should vanish promptly on tab close.
+        browser_inventory_interval=6
+    elif [[ "$media_status" == "Idle" ]]; then
         browser_inventory_interval="$BROWSER_INVENTORY_IDLE_INTERVAL"
     else
         browser_inventory_interval="$BROWSER_INVENTORY_ACTIVE_INTERVAL"

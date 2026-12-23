@@ -43,6 +43,8 @@ row=$(print -r -- "$info" | /usr/bin/jq -r '
 [[ -n "$row" ]] || exit 0
 
 IFS=$'\x1f' read -r playing title artist album app_name bundle_id parent_bundle_id duration_sec <<< "$row"
+previous_hint=$(/usr/bin/jq -c '[.info.isPlaying,.info.title,.info.artist,.info.appName,.info.bundleIdentifier,.info.parentBundleIdentifier]' "$state_file" 2>/dev/null || true)
+current_hint=$(/usr/bin/jq -c '[.isPlaying,.title,.artist,.appName,.bundleIdentifier,.parentBundleIdentifier]' <<< "$info")
 previous=$(/usr/bin/jq -r 'if (.is_playing|type)=="boolean" then .is_playing else empty end' "$state_file" 2>/dev/null)
 observed_at=$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ')
 temporary="${state_file}.$$"
@@ -52,7 +54,7 @@ temporary="${state_file}.$$"
       info:{isPlaying,title,artist,album,appName,bundleIdentifier,parentBundleIdentifier,duration}}' \
     <<< "$info" > "$temporary" || { /bin/rm -f "$temporary"; exit 0; }
 /bin/mv "$temporary" "$state_file" || exit 0
-[[ "$playing" != "$previous" ]] || exit 0
+[[ "$current_hint" != "$previous_hint" ]] || exit 0
 
 # Wake the full scanner immediately. Its authoritative payload will replace the
 # provisional MediaRemote payload below as soon as source discovery completes.
@@ -66,6 +68,9 @@ if [[ "${NOWPLAYING_DISABLE_SIGNAL:-false}" != "true" ]]; then
     fi
 fi
 
+# Identity-only changes wake discovery but do not emit another provisional
+# HA playback edge; the authoritative collector publishes the new metadata.
+[[ "$playing" != "$previous" ]] || exit 0
 [[ -n "${HA_API_URL:-}" ]] || exit 0
 
 effective_bundle_id="${parent_bundle_id:-$bundle_id}"

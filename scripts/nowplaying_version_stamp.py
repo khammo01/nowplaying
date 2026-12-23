@@ -14,6 +14,7 @@ names = (
     "media_remote_fast_path.sh", "media_volume_read.py", "scripts/media_source_present.py",
     "scripts/nagbot_computer_agent.sh", "scripts/nca_plugins/session_state.sh",
     "scripts/session_display_sampler.swift", "scripts/nowplaying_version_stamp.py",
+    "scripts/media_script_worker.js", "scripts/media_script_broker.py",
 )
 manifest = {}
 for name in names:

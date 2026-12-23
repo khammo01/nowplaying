@@ -26,13 +26,28 @@ fi
 print -r -- "$$" > "$lock/pid"
 trap '/bin/unlink "$lock/pid" 2>/dev/null || true; rmdir "$lock" 2>/dev/null || true' EXIT INT TERM
 
+safari_status=0; chrome_status=0
+/usr/bin/pgrep -x Safari >/dev/null 2>&1 || safari_status=$?
+/usr/bin/pgrep -x 'Google Chrome' >/dev/null 2>&1 || chrome_status=$?
+if (( safari_status == 1 && chrome_status == 1 )); then
+    # Do not instantiate AppleScript solely to enumerate absent browsers.
+    print -r -- '[]' | /usr/bin/python3 "$root/update_browser_cache.py" "$cache" /tmp/nagmenu_nowplaying_tab_cache
+    exit $?
+fi
 inventory="$(/usr/bin/python3 - "$root/browser_inventory.applescript" <<'PY'
+import os
 import subprocess
 import sys
 
+socket_path = os.environ.get("NOWPLAYING_MEDIA_SCRIPT_SOCKET")
+command = ["/usr/bin/osascript", sys.argv[1]]
+if socket_path:
+    from pathlib import Path
+    command = [sys.executable, str(Path(sys.argv[1]).parent / "scripts/media_script_broker.py"),
+               "call-fallback", socket_path, "15", sys.argv[1]]
 try:
     result = subprocess.run(
-        ["/usr/bin/osascript", sys.argv[1]],
+        command,
         capture_output=True,
         text=True,
         timeout=20,

@@ -47,6 +47,7 @@ trap 'exit 0' INT TERM
 nowplaying_version=$(git -C "$ROOT" describe --always --dirty 2>/dev/null || printf unknown)
 agent_version="$nowplaying_version"
 last_signature=""; last_emit=0
+next_retry=0; retry_delay=1
 while true; do
   now=$(date +%s)
   if [[ -x "$CACHE_ROOT/session-display-sampler" ]] &&
@@ -89,12 +90,21 @@ while true; do
       detector_plugins:{session_state:{status:"ok",lg_connected:$lg_connected,locked:$locked,screen_off:$screen_off,idle_seconds:$idle_seconds}},
       tools:{nowplaying:{running:$nowplaying_running,suspended:($in_use|not),version:$nowplaying_version}}}' )
   tmp="$STATE_FILE.tmp.$$"; printf '%s\n' "$payload" > "$tmp" && mv "$tmp" "$STATE_FILE"
-  signature=$(jq -c 'del(.sent_at,.updated_epoch,.tools.nowplaying.version,.agent_version)' <<<"$payload")
-  if [[ "$signature" != "$last_signature" || $((now-last_emit)) -ge "$HEARTBEAT" ]]; then
-    curl -sS --connect-timeout 2 --max-time 4 -o /dev/null \
+  # Idle age is diagnostic telemetry, not an edge (both copies must be excluded).
+  signature=$(jq -c 'del(.sent_at,.updated_epoch,.idle_seconds,.detector_plugins.session_state.idle_seconds,.tools.nowplaying.version,.agent_version)' <<<"$payload")
+  if (( now >= next_retry )) && [[ "$signature" != "$last_signature" || $((now-last_emit)) -ge "$HEARTBEAT" ]]; then
+    if curl -fsS --connect-timeout 2 --max-time 4 -o /dev/null \
       -H "Authorization: Bearer $BEARER_TOKEN" -H 'Content-Type: application/json' \
-      -d "$payload" "$HA_BASE_URL/api/events/nagbot_computer_agent_state" || true
-    last_signature="$signature"; last_emit="$now"
+      -d "$payload" "$HA_BASE_URL/api/events/nagbot_computer_agent_state"; then
+      last_signature="$signature"; last_emit="$now"
+      next_retry=0; retry_delay=1
+    else
+      # Failed transport/HTTP responses do not acknowledge this state. Retry the
+      # latest sample with capped backoff rather than hammering an unavailable HA.
+      next_retry=$(( $(date +%s) + retry_delay ))
+      retry_delay=$((retry_delay * 2))
+      (( retry_delay > 30 )) && retry_delay=30
+    fi
   fi
   [[ "${1:-}" == "--once" ]] && break
   sleep "$INTERVAL"
