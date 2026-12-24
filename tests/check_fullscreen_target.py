@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory() as directory:
   ('closed cached identity fails without other video','target','{}','{"Safari",1,2,"https://www.youtube.com/watch?v=closed"}','{}','{"Safari",3,"other"}','ERROR|The selected YouTube tab is no longer open'),
   ('system key preserves non YouTube source','system_playpause','{}','{"Safari",1,2,"https://netflix.com/watch/test"}','{}','{"Safari",3,"other"}','NO_TARGET|No current YouTube video found'),
   ('system key has no arbitrary playing fallback','system_playpause','{}','{}','{}','{"Safari",3,"other"}','NO_TARGET|No current YouTube video found'),
-  ('system key uses paused fullscreen','system_playpause','{"Safari",1,"fullscreen"}','{}','{}','{}','fullscreen'),
+  ('system key uses paused fullscreen even with a cached background video','system_playpause','{"Safari",1,"fullscreen"}','{"Safari",1,2,"https://www.youtube.com/watch?v=background"}','{"Safari",2,"background"}','{}','fullscreen'),
  ]
  for name,command,full,cache,resolved,fallback,expected in cases:
   s=source
@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory() as directory:
  # Exercise the actual shell routing with process boundaries replaced.
  for result,native_expected,status_expected in [('NO_TARGET|none',True,0),('ERROR|closed',False,1),('paused',False,0),('playing',False,0)]:
   script=p/'media_command.sh';native=p/'native';called=p/'native-called'
-  fake=p/'osascript';fake.write_text('#!/bin/zsh\nprint -r -- '+repr(result)+'\n');fake.chmod(0o755)
+  fake=p/'osascript';fake.write_text('#!/bin/zsh\n[[ "$2" == system_playpause && -z "${3:-}" ]] || exit 77\nprint -r -- '+repr(result)+'\n');fake.chmod(0o755)
   native.write_text('#!/bin/zsh\ntouch '+str(called)+'\n');native.chmod(0o755)
   script.write_text((ROOT/'media_command.sh').read_text().replace('/usr/bin/osascript',str(fake)).replace('/opt/homebrew/bin/nowplaying-cli',str(native)))
   called.unlink(missing_ok=True);r=subprocess.run(['zsh',str(script),'system_playpause','youtube'],capture_output=True,text=True)
@@ -90,4 +90,31 @@ with tempfile.TemporaryDirectory() as directory:
   result=subprocess.run(['/usr/bin/osascript',str(script)],capture_output=True,text=True)
   assert result.returncode==0,(name,result.stderr)
   assert result.stdout.strip()==expected,(name,result.stdout,result.stderr)
+  print('PASS',name)
+
+# A silent player refusal must not be reported as success. A second request
+# may only request Play on the same paused video; it must not toggle again.
+for name, observed, final, expected in [
+ ('already resumed', 'playing', 'playing', 'playing'),
+ ('retry resumes', 'paused', 'playing', 'playing'),
+ ('retry refused', 'paused', 'paused', 'ERROR|Requested playing but observed paused'),
+ ('changed item', 'changed', 'changed', 'ERROR|Requested playing but observed changed'),
+]:
+ with tempfile.TemporaryDirectory() as directory:
+  script=Path(directory)/'verify.applescript'
+  s=replace_handler(source,'resolve_fullscreen_target','on resolve_fullscreen_target()\n return {"Safari",1,"fullscreen"}\nend resolve_fullscreen_target')
+  s='property checks : 0\n'+s
+  s=replace_handler(s,'javascript_on_target',f'''on javascript_on_target(targetParts, javascriptText)
+ if javascriptText contains "const videos=" then return "playing"
+ if javascriptText contains "const r=t.v.play()" then
+  if checks is not 1 then error "Unexpected retry"
+  return "requested"
+ end if
+ set checks to checks + 1
+ if checks is 1 then return "{observed}"
+ return "{final}"
+end javascript_on_target''')
+  script.write_text(s)
+  r=subprocess.run(['osascript',str(script),'system_playpause'],capture_output=True,text=True,check=True)
+  assert r.stdout.strip()==expected,(name,r.stdout,r.stderr)
   print('PASS',name)

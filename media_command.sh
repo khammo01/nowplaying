@@ -50,9 +50,11 @@ case "$media_source:$command_name" in
       print -- "suppressed duplicate playpause during exact YouTube handoff"
       exit 0
     fi
-    # Use the authoritative cached browser identity without an all-tab scan.
+    # A physical play/pause press must prefer the actual fullscreen video,
+    # even when its paused NowPlaying card has expired. This probe runs only
+    # on explicit commands, never in the recurring collector.
     # Only an absent YouTube target permits the system media-key fallback.
-    target_result=$(/usr/bin/osascript "$root/youtube_target_command.applescript" system_playpause cached_only) || exit $?
+    target_result=$(/usr/bin/osascript "$root/youtube_target_command.applescript" system_playpause) || exit $?
     case "$target_result" in
       NO_TARGET\|*)
         if [[ -x /opt/homebrew/bin/nowplaying-cli ]]; then
@@ -62,7 +64,7 @@ case "$media_source:$command_name" in
           /usr/bin/osascript -e 'tell application "BetterTouchTool" to trigger_action "{\"BTTPredefinedActionType\":23}"'
         fi
         ;;
-      ERROR\|*) print -u2 -- "$target_result"; exit 1 ;;
+      ERROR\|*|error:*|no-video) print -u2 -- "$target_result"; exit 1 ;;
       *) print -r -- "$target_result" ;;
     esac
     ;;

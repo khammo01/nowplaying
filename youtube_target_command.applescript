@@ -257,8 +257,23 @@ on run argv
 	-- macOS MediaRemote, which Safari may drop while a YouTube tab continues
 	-- playing, and avoids changing the frontmost app just to send the "k" key.
 	if commandName is "playpause" then
-		set playPauseJS to "(() => { const videos=[...document.querySelectorAll('video')];const visible=v=>{const r=v.getBoundingClientRect();return r.width>0&&r.height>0&&r.bottom>0&&r.right>0&&r.top<innerHeight&&r.left<innerWidth;};const v=(location.pathname.startsWith('/shorts/')?videos.find(visible):null)||videos.find(v=>!v.paused&&!v.ended&&v.readyState>=2)||videos.find(visible)||videos.find(v=>v.readyState>=2)||videos[0]; const p=location.pathname.startsWith('/shorts/')?null:document.getElementById('movie_player');try { if(!v)return 'no-video';if(!v.paused&&!v.ended){v.pause();if(p&&typeof p.pauseVideo==='function')p.pauseVideo();return 'paused';}if(v.ended)v.currentTime=0;if(typeof window!=='undefined')window.__nagmenuManualPlay?.allow(v);if(p&&typeof p.playVideo==='function'){p.playVideo();}else{const r=v.play();if(r&&typeof r.catch==='function')r.catch(()=>{});}return 'playing'; }catch(e){return 'error:'+String(e);} })()"
-		return my javascript_on_target(targetParts, playPauseJS)
+		set playPauseJS to "(() => { const videos=[...document.querySelectorAll('video')];const visible=v=>{const r=v.getBoundingClientRect();return r.width>0&&r.height>0&&r.bottom>0&&r.right>0&&r.top<innerHeight&&r.left<innerWidth;};const fs=document.fullscreenElement||document.webkitFullscreenElement;const v=videos.find(v=>v.webkitDisplayingFullscreen||v.webkitPresentationMode==='fullscreen'||(fs&&(fs===v||fs.contains?.(v))))||(location.pathname.startsWith('/shorts/')?videos.find(visible):null)||videos.find(v=>!v.paused&&!v.ended&&v.readyState>=2)||videos.find(visible)||videos.find(v=>v.readyState>=2)||videos[0]; const p=location.pathname.startsWith('/shorts/')?null:document.getElementById('movie_player');try { if(!v)return 'no-video';if(typeof window!=='undefined')window.__nagmenuToggleCheck={v,url:location.href};if(!v.paused&&!v.ended){v.pause();if(p&&typeof p.pauseVideo==='function')p.pauseVideo();return 'paused';}if(v.ended)v.currentTime=0;if(typeof window!=='undefined')window.__nagmenuManualPlay?.allow(v);if(p&&typeof p.playVideo==='function'){p.playVideo();}else{const r=v.play();if(r&&typeof r.catch==='function')r.catch(()=>{});}return 'playing'; }catch(e){return 'error:'+String(e);} })()"
+		set toggleResult to my javascript_on_target(targetParts, playPauseJS)
+		-- The page API can accept a Play request without actually starting it.
+		-- Verify only the exact video just toggled; never toggle again blindly.
+		if toggleResult is "playing" or toggleResult is "paused" then
+			delay 0.35
+			set verifyJS to "(() => {const t=window.__nagmenuToggleCheck;if(!t||t.url!==location.href||!t.v.isConnected)return 'changed';return t.v.paused?'paused':'playing';})()"
+			set observedState to my javascript_on_target(targetParts, verifyJS)
+			if toggleResult is "playing" and observedState is "paused" then
+				set retryJS to "(() => {const t=window.__nagmenuToggleCheck;if(!t||t.url!==location.href||!t.v.isConnected||!t.v.paused)return 'skip';window.__nagmenuManualPlay?.allow(t.v);try{const r=t.v.play();r?.catch?.(()=>{});return 'requested';}catch(e){return 'error:'+String(e);}})()"
+				my javascript_on_target(targetParts, retryJS)
+				delay 0.35
+				set observedState to my javascript_on_target(targetParts, verifyJS)
+			end if
+			if observedState is not toggleResult then return "ERROR|Requested " & toggleResult & " but observed " & observedState
+		end if
+		return toggleResult
 	end if
 
 	-- Exit fullscreen directly inside the tab. A System Events "f" keystroke
